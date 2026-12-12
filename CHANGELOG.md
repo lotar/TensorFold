@@ -4,6 +4,8 @@ Each release's page on GitHub has its notes and measurements. See [the 1.0.0 rel
 
 ## Unreleased
 
+- Batch shared-round Qwen4 Metal DFlash2 and MTP drafting with multi-stream keep (#7704). Thanks to @lotar.
+
 
 
 - lanes: opt-in request-local replay drafting (`draft_token_ids`, 1-8,192 in-vocab tokens) and `speculative.adaptive` telemetry (`TF_EDIT_CACHE=1` or `TF_SUFFIX_VOTE=1`) with offline paired capture verification (`tools/bench_adaptive.py`) (#7722).
