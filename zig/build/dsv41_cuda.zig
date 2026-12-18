@@ -56,7 +56,7 @@ pub fn steps(b: *std.Build) void {
     prepared_admission.setCwd(b.path("."));
     b.step("test-dsv41-prepared-admission-host", "Prepared pack ownership through actual CUDA admission refusals").dependOn(&prepared_admission.step);
     @import("dsv41_latent_q2.zig").steps(b);
-    const real = @import("dsv41_images.zig").images(b, b.option([]const u8, "dsv41-nvcc", "Optional family nvcc compiler"), b.option([]const u8, "dsv41-fatbins", "Optional complete family prebuilt image directory"));
+    const real = @import("dsv41_images.zig").images(b, b.option([]const u8, "dsv41-nvcc", "Optional family nvcc compiler"), b.option([]const u8, "dsv41-fatbins", "Optional complete family prebuilt image directory"), b.option([]const u8, "dsv41-sm", "Family nvcc SM list (default 121 = GB10; 120 = RTX 5090; comma list allowed)") orelse "121");
     _ = @import("dsv41_images.zig").module(b, b.graph.host, .Debug, runtime(b, b.graph.host, false), null);
     const check_target = b.resolveTargetQuery(.{ .cpu_arch = b.graph.host.result.cpu.arch, .os_tag = .linux, .abi = .gnu });
     const heads_check = b.addExecutable(.{ .name = "tf-dsv41-prefill-heads", .root_module = module(b, check_target, "prefill_heads_check.zig", false) });
@@ -83,6 +83,8 @@ pub fn steps(b: *std.Build) void {
     const sm_test = b.addTest(.{ .root_module = sm_module, .filters = &.{ "DeepSeek refuses pre-cluster GPUs", "DeepSeek release kernels refuse" } });
     const sm_run = b.addRunArtifact(sm_test);
     b.step("test-dsv41-sm-host", "Check SM refusal before image load with a fake driver and inert images").dependOn(&sm_run.step);
+    const slab = b.addRunArtifact(b.addTest(.{ .root_module = module(b, b.graph.host, "slab_core_test.zig", false) }));
+    b.step("test-dsv41-slab-host", "Expert slab size classes, residency, promotion and TFQ6 word offsets without devices").dependOn(&slab.step);
     const forms = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("zig/src/core/exl3_prepare.zig"), .target = b.graph.host, .optimize = .Debug }) }));
     host_step.dependOn(&forms.step);
     const coal4 = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("zig/src/families/deepseek_v41/coal4_test.zig"), .target = b.graph.host, .optimize = .Debug }) }));

@@ -265,6 +265,15 @@ pub const Model = struct {
         const expert_slab_mod = @import("expert_slab.zig");
         const slab_gib = try expert_slab_mod.Slab.cacheGibEnv();
         const use_slab = slab_gib != null and world == 1 and m.cfg.format == .exl3;
+        // Either NVMe expert slab (EXL3 here, TFQ6 in loadTfq6Moe) fences its Pool B on one stream; TF_DSV41_PF_TBO's
+        // side stream could still read a half. Refused before either slab allocates anything.
+        if (slab_gib != null and world == 1 and (use_slab or m.cfg.tfq6_moe)) {
+            const knobs = @import("serve_knobs.zig");
+            if (try knobs.pfTbo(&knobs.env)) {
+                std.log.scoped(.dsv41).err("TF_DSV41_PF_TBO=1 cannot run with the NVMe expert slab (TF_DSV41_EXPERT_CACHE_GIB)", .{});
+                return error.BadKnob;
+            }
+        }
         // TF_DSV41_PREPARED (prepared.zig): each layer's host images read back instead of rebuilt from the pack
         if (use_slab and prepared_boot != null) return error.Unsupported;
         if (!use_slab and prepared_boot == null and !cuda_stage.isStaged(o)) cache = try prepared.Cache.fromEnv(gpa, io, &m.pack, try prepared.keyFor(&m.cfg, m.tcfg.rank, world, blocks, o.drafts));
@@ -327,7 +336,7 @@ pub const Model = struct {
         }.of;
         if (cache) |c| std.log.info("dsv41 load: weights {d:.0} ms ({d:.0} ms images, {d:.0} ms upload + digest), {d:.1} GiB; prepared {s}: {d} read ({d:.1} GiB in {d:.0} ms), {d} built, {d} written ({d:.0} ms)", .{ ms(std.Io.Clock.awake.now(io).toNanoseconds() - t_load), ms(t_build), ms(t_upload), @as(f64, @floatFromInt(m.weights.bytes)) / (1 << 30), c.root, c.stats.hits, @as(f64, @floatFromInt(c.stats.read_bytes)) / (1 << 30), ms(c.stats.read_ns), c.stats.misses, c.stats.written, ms(c.stats.write_ns) }) else std.log.info("dsv41 load: weights {d:.0} ms ({d:.0} ms images from the pack, {d:.0} ms upload + digest), {d:.1} GiB; TF_DSV41_PREPARED unset", .{ ms(std.Io.Clock.awake.now(io).toNanoseconds() - t_load), ms(t_build), ms(t_upload), @as(f64, @floatFromInt(m.weights.bytes)) / (1 << 30) });
         if (m.cfg.tfq6_moe) {
-            try m.kernels.loadTfq6Moe(gpa, io, &m.driver, pack_dir, m.cfg.layers, m.cfg.experts, m.cfg.hidden, m.cfg.expert_width, m.cfg.topk);
+            try m.kernels.loadTfq6Moe(gpa, io, &m.driver, pack_dir, m.cfg.layers, m.cfg.experts, m.cfg.hidden, m.cfg.expert_width, m.cfg.topk, world);
         }
         if (use_slab) {
             m.expert_slab = try expert_slab_mod.Slab.init(gpa, io, &m.driver, pack_dir, &m.pack, &m.pl, &m.cfg, slab_gib.?);

@@ -35,10 +35,10 @@ pub fn admit(k: *dk.Kernels, ctx: *const cuda.Context, io: std.Io, c: *const Con
     if (c.format == .release_fp8) try boot(k, ctx, io, c, rank, world);
 }
 
-/// A release run's boot on this rank: GB10's block-scaled MMA images (else refused by name), its Engram shards on disk.
+/// A release run's boot on this rank: sm_120a/sm_121a block-scaled MMA images (else refused by name), its Engram shards on disk.
 pub fn boot(k: *dk.Kernels, ctx: *const cuda.Context, io: std.Io, c: *const Config, rank: u32, world: u32) !void {
     k.loadRelease(ctx) catch |err| {
-        if (!quiet) std.log.err("DeepSeek V4.1 CUDA: the release kernels did not load ({t}); they run on sm_121a (GB10)", .{err});
+        if (!quiet) std.log.err("DeepSeek V4.1 CUDA: the release kernels did not load ({t}); they run on sm_120a (RTX 5090) or sm_121a (GB10)", .{err});
         return err;
     };
     const dir = try environment.path("TF_DSV41_ENGRAM_DIR", (environment.Process{}).get("TF_DSV41_ENGRAM_DIR"));

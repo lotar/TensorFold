@@ -16,6 +16,10 @@ pub const release = @import("kernels_release.zig");
 pub const plain_blas = @import("plain_blas.zig");
 /// sampling.cu (its own module, loaded by the keyed sampler)
 pub const sampling = @import("sampling_kernels.zig");
+/// The NVMe expert slabs' shared core (expert_slab.zig, tfq6_slab.zig): AIO, pools, size classes, residency.
+pub const slab_core = @import("slab_core.zig");
+/// TFQ6 MoE experts streamed from NVMe (TF_DSV41_EXPERT_CACHE_GIB at TP=1) instead of held in VRAM.
+pub const tfq6_slab = @import("tfq6_slab.zig");
 
 fn Blob(comptime import_name: []const u8) type {
     return struct {
@@ -66,7 +70,7 @@ const Lin2Blob = struct {
 };
 pub const lin2_image: []const u8 = &Lin2Blob.bytes;
 
-/// The release-format images (sm_121a only, zig/build/dsv41_units.zig `release`); empty when the build has none.
+/// The release-format images (sm_120a / sm_121a, zig/build/dsv41_units.zig `release`); empty when the build has none.
 pub const release_images = struct {
     pub const proj: []const u8 = &Blob("dsv41_fatbin_dsv41_rel").bytes;
     pub const glue: []const u8 = &Blob("dsv41_fatbin_dsv41_rel_glue").bytes;
@@ -88,6 +92,11 @@ fn env(name: [:0]const u8) ?[]const u8 {
     return @import("sys").environment.Process.get(.{}, name);
 }
 
+/// The capabilities whose arch-specific block-scaled MMA the release images target: sm_120a (RTX 5090), sm_121a (GB10).
+pub fn releaseSm(sm: u32) bool {
+    return sm == 120 or sm == 121;
+}
+
 pub const Kernels = struct {
     mods: [30]cuda.Module,
     kv_glue: kv_glue.Functions,
@@ -104,8 +113,11 @@ pub const Kernels = struct {
         kernels: cuda.tfq6.Kernels,
         owned: []cuda.tfq6.OwnedMoeLayer,
         layers: []cuda.tfq6.MoeLayer,
+        /// Set when the experts live in the NVMe slab (`owned` is then empty; `layers` view the slab's memory).
+        slab: ?*tfq6_slab.Tfq6Slab = null,
 
         pub fn deinit(t: *Tfq6Moe) void {
+            if (t.slab) |sl| sl.deinit();
             for (t.owned) |*l| l.deinit();
             t.gpa.free(t.owned);
             t.gpa.free(t.layers);
@@ -166,10 +178,11 @@ pub const Kernels = struct {
         if (mode.cluster) std.log.scoped(.dsv41).info("lin2: dense3's split-K launches of up to 32 rows reduce their partials in a cluster's shared memory (TF_DSV41_LIN2_CLUSTER)", .{});
     }
 
-    /// The release-format set on top of `load`'s: GB10's sm_121a block-scaled mma only, else a refusal by name.
+    /// The release-format set on top of `load`'s: the block-scaled mma of sm_120a (RTX 5090) or sm_121a (GB10) only,
+    /// else a refusal by name (the error keeps its historical name).
     pub fn loadRelease(k: *Kernels, ctx: *const cuda.Context) !void {
         if (k.rel != null) return;
-        if (try ctx.capability() != 121) return error.DeepSeekReleaseRequiresSm121;
+        if (!releaseSm(try ctx.capability())) return error.DeepSeekReleaseRequiresSm121;
         if (release_images.proj.len == 0 or release_images.glue.len == 0 or release_images.ex.len == 0) return error.ReleaseKernelsNotBuilt;
         var r: Release = undefined;
         r.mods[0] = try cuda.Module.load(ctx.d, release_images.proj);
@@ -198,15 +211,25 @@ pub const Kernels = struct {
         return .{ .f = &k.rel.?.f, .s = s };
     }
 
-    pub fn loadTfq6Moe(k: *Kernels, gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, pack_dir: []const u8, num_layers: u32, experts_count: u32, dims: u32, inter: u32, topk: u32) !void {
+    /// The TFQ6 routed experts: every layer uploaded to VRAM, or (TF_DSV41_EXPERT_CACHE_GIB set, `world` 1) the NVMe slab.
+    pub fn loadTfq6Moe(k: *Kernels, gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, pack_dir: []const u8, num_layers: u32, experts_count: u32, dims: u32, inter: u32, topk: u32, world: u32) !void {
         if (k.tfq6_moe != null) return;
         const t = try gpa.create(Tfq6Moe);
         errdefer gpa.destroy(t);
         t.gpa = gpa;
+        t.slab = null;
         t.kernels = try cuda.tfq6.Kernels.load(d);
         errdefer t.kernels.unload();
         try t.kernels.reserveMoe(4096 * @as(usize, topk) * (@as(usize, inter) + @as(usize, dims) / 2 + 256));
         try t.kernels.reserveMoeBatch(4096 * @as(usize, topk));
+        if (world == 1) if (try slab_core.cacheGibEnv()) |cache_gib| {
+            t.owned = &.{};
+            t.layers = try gpa.alloc(cuda.tfq6.MoeLayer, num_layers);
+            errdefer gpa.free(t.layers);
+            t.slab = try tfq6_slab.Tfq6Slab.init(gpa, io, d, pack_dir, num_layers, experts_count, dims, inter, cache_gib, t.layers);
+            k.tfq6_moe = t;
+            return;
+        };
         t.owned = try gpa.alloc(cuda.tfq6.OwnedMoeLayer, num_layers);
         errdefer gpa.free(t.owned);
         t.layers = try gpa.alloc(cuda.tfq6.MoeLayer, num_layers);
@@ -455,7 +478,7 @@ test "DeepSeek refuses pre-cluster GPUs before loading any image" {
     try std.testing.expectEqual(before, Fake.loads);
 }
 
-test "DeepSeek release kernels refuse every GPU but sm_121 before loading an image" {
+test "DeepSeek release kernels refuse every GPU but sm_120 and sm_121 before loading an image" {
     const abi = cuda.abi;
     const Fake = struct {
         var sm: u32 = 0;
@@ -480,14 +503,17 @@ test "DeepSeek release kernels refuse every GPU but sm_121 before loading an ima
     var k: Kernels = undefined;
     k.rel = null;
     Fake.loads = 0;
-    for ([_]u32{ 90, 100, 110, 120 }) |sm| {
+    for ([_]u32{ 80, 90, 100, 110, 122, 130 }) |sm| {
         Fake.sm = sm;
         try std.testing.expectError(error.DeepSeekReleaseRequiresSm121, k.loadRelease(&ctx));
         try std.testing.expectEqual(@as(usize, 0), Fake.loads);
     }
-    Fake.sm = 121;
     const built = release_images.proj.len > 0 and release_images.glue.len > 0 and release_images.ex.len > 0;
-    try std.testing.expectError(if (built) error.NotReady else error.ReleaseKernelsNotBuilt, k.loadRelease(&ctx));
-    try std.testing.expectEqual(@intFromBool(built), Fake.loads);
-    try std.testing.expect(k.rel == null);
+    for ([_]u32{ 120, 121 }) |sm| {
+        Fake.sm = sm;
+        const before = Fake.loads;
+        try std.testing.expectError(if (built) error.NotReady else error.ReleaseKernelsNotBuilt, k.loadRelease(&ctx));
+        try std.testing.expectEqual(before + @intFromBool(built), Fake.loads);
+        try std.testing.expect(k.rel == null);
+    }
 }

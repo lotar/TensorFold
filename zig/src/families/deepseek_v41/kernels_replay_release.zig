@@ -362,6 +362,8 @@ pub fn call(o: kr.Ops, ex: kr.ex.Ops, tfq6_moe: ?*const dk.Kernels.Tfq6Moe, func
         const m: usize = @intCast(try rows(x));
         const topk: u32 = @intCast(try cols(pick));
         const d_cols: c_int = try cols(x);
+        // NVMe slab (tfq6_slab.zig): the picked experts resident or staged, their metas pointing there
+        if (tm.slab) |sl| try sl.ensureLayer(ex.s, @intCast(layer_idx), pick.ptr, @intCast(pick.stride[0]), m, topk);
         try cuda.tfq6.moe_rt.launchMoe(
             &tm.kernels,
             ex.s,
@@ -381,6 +383,7 @@ pub fn call(o: kr.Ops, ex: kr.ex.Ops, tfq6_moe: ?*const dk.Kernels.Tfq6Moe, func
             false,
             null,
         );
+        if (tm.slab) |sl| try sl.markPrefillDone(ex.s, @intCast(layer_idx), m);
         const has_shared = numel(shared) != 0;
         try ex.tfq6Combine(.{
             .ey = ey.ptr,

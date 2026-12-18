@@ -204,7 +204,12 @@ pub fn glueOne(ctx: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!v
     if (eql(u8, step, "zeros")) return zero(r, try r.tensorAddr(x[0].arg.t), bytesOf(x[0].arg.t));
     if (eql(u8, step, "image_keep")) return (try hooks.vision()).keep(f, r, c);
     if (eql(u8, step, "image_split") or eql(u8, step, "image_merge")) return (try hooks.vision()).split(f, r, c, eql(u8, step, "image_merge"));
-    if (eql(u8, step, "gm_ticket_again")) return zero(r, try r.tensorAddr(x[0].arg.t), bytesOf(x[0].arg.t)); // vision.moe's text call: the same layer
+    if (eql(u8, step, "gm_ticket_again")) {
+        // vision.moe's text call: the same layer, its own picks (gm_picks ran for them): the slab stages any cold
+        // expert only text rows picked (the image call's staging covered its own picks only)
+        if (f.expert_slab) |slab| try slab.ensurePrefillLayer(r, st.layer, null, st.pf_pick_dev, st.pf_pick_count, st.pf_rows);
+        return zero(r, try r.tensorAddr(x[0].arg.t), bytesOf(x[0].arg.t));
+    }
     if (eql(u8, step, "cand_keys")) {
         const blocks = x[0].arg.t;
         return k.candKeys(try r.tensorAddr(blocks), ld(blocks), dim(blocks, 0), dim(blocks, 1), @intCast(x[2].arg.i), try r.tensorAddr(x[1].arg.t));
@@ -247,7 +252,9 @@ pub fn glueOne(ctx: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!v
         st.layer = st.layers[st.moe];
         st.moe += 1;
         if (f.expert_slab) |slab| {
-            const next_L: ?u32 = if (st.moe < st.layers.len) st.layers[st.moe] else null;
+            // CED replay's encoder pass ends on the decoder's first layer without its MoE: never prefetch that one
+            const moe_end = if (st.mode == .replay) st.layers.len -| 1 else st.layers.len;
+            const next_L: ?u32 = if (st.moe < moe_end) st.layers[st.moe] else null;
             try slab.ensurePrefillLayer(r, st.layer, next_L, st.pf_pick_dev, st.pf_pick_count, st.pf_rows);
         }
         return zero(r, try r.tensorAddr(x[0].arg.t), bytesOf(x[0].arg.t));

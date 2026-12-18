@@ -50,8 +50,16 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
         counts[@backingInt(group(r))] += 1;
     };
-    try t.expectEqual([4]usize{ 121, 65, 39, 58 }, counts);
+    try t.expectEqual([4]usize{ 121, 65, 41, 58 }, counts);
     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+}
+
+test "DeepSeek strict env: the discrete-VRAM expert pool settings are registered GiB amounts" {
+    for ([_][]const u8{ "TF_DSV41_VRAM_CACHE_GIB", "TF_DSV41_VRAM_RESERVE_GIB" }) |name| {
+        try t.expectEqual(e.Kind.real, e.rule(name).kind);
+        for ([_][]const u8{ "0", "6", "12.5", " 8 " }) |ok| try check(name, ok, true);
+        for ([_][]const u8{ "-1", "abc", "inf", "nan" }) |bad| try check(name, bad, false);
+    }
 }
 
 test "DeepSeek strict env: unset and each rule's permitted blank settings read as the caller's default" {

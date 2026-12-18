@@ -191,6 +191,8 @@ fn Rules(comptime Rule: type) type {
             .{ .name = "TF_DSV41_GM_FP8", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
 .{ .name = "TF_DSV41_EXPERT_CACHE_GIB", .scope = .dsv41, .kind = .real, .trim = " \t\r\n", .forms = "a positive GiB budget for the NVMe expert slab cache" },
             .{ .name = "TF_DSV41_EXPERT_PACK", .scope = .dsv41, .kind = .path, .trim = " \t\r\n", .forms = "a directory path for experts.nvme and experts.idx" },
+            .{ .name = "TF_DSV41_VRAM_CACHE_GIB", .scope = .dsv41, .kind = .real, .trim = " \t\r\n", .forms = "a GiB budget for the discrete-VRAM hot expert pool in front of the slab cache (0 or unset = off)" },
+            .{ .name = "TF_DSV41_VRAM_RESERVE_GIB", .scope = .dsv41, .kind = .real, .trim = " \t\r\n", .forms = "GiB of free VRAM the hot expert pool leaves untouched (default 6)" },
         };
     };
 }

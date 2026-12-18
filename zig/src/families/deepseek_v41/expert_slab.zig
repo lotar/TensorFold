@@ -1,22 +1,23 @@
-//! Zero-copy GB10 unified-memory LFU/LRU expert slab cache + O_DIRECT Linux AIO prefetcher
-//! for serving DeepSeek-V4.1-Flash EXL3 on a single 128 GB DGX Spark (TP=1).
+//! Zero-copy LFU/LRU expert slab cache + O_DIRECT Linux AIO prefetcher for serving DeepSeek-V4.1-Flash EXL3 at TP=1:
+//! a 128 GB DGX Spark (unified memory) or a discrete GPU such as the RTX 5090 (GDDR7 + host RAM over PCIe).
 //!
-//! Architecture:
-//! - Backbone routed-expert trellises (layers 0..backbone-1, ~158 GiB at 2.5 bpw) are packed
-//!   once into a 4 KiB-aligned per-expert file (`experts.nvme` + `experts.idx`) where each
-//!   expert's [w1 | w3 | w2] trellises are contiguous so one O_DIRECT read fetches all three.
-//! - Dense trunk, suh/svh scales, K2 tables, shared experts, and DSpark MTP layers remain
-//!   100% resident in GPU RAM (~19 GiB total).
-//! - Pool A (~80 GiB): unified-memory (mmap + CU_MEMHOSTREGISTER_DEVICEMAP) LFU-Clock slab
-//!   cache holding ~55% of 2.5 bpw (or ~93% of 1.68 bpw) routed experts. NVMe O_DIRECT AIO
-//!   DMAs straight into GPU-mapped LPDDR5X pages with zero cudaMemcpy.
-//! - Pool B (~4.4 GiB): double-buffered 2-half prefill streaming ring. Prefill streams cold
-//!   experts of layer L+1 in the background into Pool B[(L+1)&1] while GPU computes layer L,
-//!   never evicting hot decode experts from Pool A.
+//! Architecture (the shared primitives live in slab_core.zig, also used by tfq6_slab.zig):
+//! - Backbone routed-expert trellises (layers 0..backbone-1) are packed once into a 4 KiB-aligned per-expert file
+//!   (`experts.nvme` + `experts.idx`) where each expert's [w1 | w3 | w2] trellises are contiguous so one O_DIRECT
+//!   read fetches all three.
+//! - Dense trunk, suh/svh scales, K2 tables, shared experts, and DSpark MTP layers remain resident in GPU memory.
+//! - Slots come in 1 or 2 compact size classes (Class S / Class L, slab_core.SizeClassPlan): a uniform pack
+//!   (tekosML) keeps one class, a mixed-width pack (Mia-AiLab) two, so many more experts fit the same budget.
+//! - Pool V (TF_DSV41_VRAM_CACHE_GIB, discrete GPUs only): the hottest experts in VRAM, filled at boot and by lazy
+//!   promotion of hot Pool A experts (at most one swap a layer call, on 0-miss calls, with hysteresis).
+//! - Pool A (TF_DSV41_EXPERT_CACHE_GIB): mmap + CU_MEMHOSTREGISTER_DEVICEMAP LFU-Clock slab cache. NVMe O_DIRECT AIO
+//!   DMAs straight into GPU-mapped host pages; every cold miss lands here (Pool V is never evicted by a miss).
+//! - Pool B: double-buffered 2-half prefill byte-bump ring. Prefill streams cold experts of layer L+1 in the
+//!   background into Pool B[(L+1)&1] while GPU computes layer L, never evicting hot decode experts.
 
 const std = @import("std");
-const linux = std.os.linux;
 const cuda = @import("cuda");
+const core = @import("dsv41_kernels").slab_core;
 const plan = @import("plan.zig");
 const Pack = @import("pack.zig").Pack;
 const Config = @import("config.zig").Config;
@@ -29,12 +30,14 @@ const exl3 = cuda.qlinear.block.experts;
 const log = std.log.scoped(.dsv41_slab);
 
 pub const magic = "DSV41EX1";
-pub const page_size: usize = 4096;
-pub const none: u32 = std.math.maxInt(u32);
-const sub_io_bytes: usize = 512 << 10; // 512 KiB sub-IOCBs saturate NVMe queues even on 1-2 decode misses
-const aio_depth: u32 = 512;
+pub const page_size = core.page_size;
+pub const none = core.none;
+pub const Header = core.Header;
+pub const Entry = core.Entry;
+const AioCtx = core.AioCtx;
+const memBarrier = core.memBarrier;
+const monotonicNs = core.monotonicNs;
 const sparse_prefill_max_rows: usize = 1024; // prompts <= 1024 rows fetch ONLY picked misses instead of all cold experts
-const chunk_target_bytes: usize = 2 << 30; // 2 GiB mmap + cuMemHostRegister chunks
 const cu_memhostregister_devicemap: c_uint = 0x02;
 const max_graph_rows: usize = 64;
 const split_ticket_bytes: usize = 512 * 1024; // 131,072 i32s (> 64*9 * 4 * 16 = 36,864 max needed)
@@ -51,370 +54,16 @@ fn splitTotalElems(tp_stride: usize) usize {
     return splitMembersMissOff(tp_stride) + tp_stride * max_graph_rows;
 }
 
-fn monotonicNs() u64 {
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.MONOTONIC, &ts);
-    return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
-}
-
-fn memBarrier() void {
-    var v: u32 = 0;
-    _ = @atomicRmw(u32, &v, .Xchg, 1, .seq_cst);
-}
-
-pub const Header = extern struct {
-    magic: [8]u8 = magic.*,
-    num_layers: u32,
-    num_experts: u32,
-    max_io_bytes: u32,
-    reserved: u32 = 0,
-    total_nvme_bytes: u64,
-};
-
-pub const Entry = extern struct {
-    file_off: u64,
-    io_bytes: u32,
-    w1_off: u32,
-    w3_off: u32,
-    w2_off: u32,
-};
-
-// Linux native AIO ABI (linux/aio_abi.h, little-endian)
-const aio_context_t = usize;
-const cmd_pread: u16 = 0;
-
-const Iocb = extern struct {
-    data: u64 = 0,
-    key: u32 = 0,
-    rw_flags: u32 = 0,
-    lio_opcode: u16 = 0,
-    reqprio: i16 = 0,
-    fildes: u32 = 0,
-    buf: u64 = 0,
-    nbytes: u64 = 0,
-    offset: i64 = 0,
-    reserved2: u64 = 0,
-    flags: u32 = 0,
-    resfd: u32 = 0,
-};
-
-const IoEvent = extern struct {
-    data: u64,
-    obj: u64,
-    res: i64,
-    res2: i64,
-};
-
-fn ioSetup(n: u32, ctx: *aio_context_t) usize {
-    return linux.syscall2(.io_setup, n, @intFromPtr(ctx));
-}
-fn ioDestroy(ctx: aio_context_t) usize {
-    return linux.syscall1(.io_destroy, ctx);
-}
-fn ioSubmit(ctx: aio_context_t, n: usize, cbs: [*]*Iocb) isize {
-    return @bitCast(linux.syscall3(.io_submit, ctx, n, @intFromPtr(cbs)));
-}
-fn ioGetevents(ctx: aio_context_t, min: usize, n: usize, ev: [*]IoEvent, ts: ?*linux.timespec) isize {
-    return @bitCast(linux.syscall5(.io_getevents, ctx, min, n, @intFromPtr(ev), @intFromPtr(ts)));
-}
-
-const AioCtx = struct {
-    ctx: aio_context_t = 0,
-    iocbs: []Iocb,
-    ptrs: []*Iocb,
-    events: []IoEvent,
-
-    fn init(gpa: std.mem.Allocator) !AioCtx {
-        var ctx: aio_context_t = 0;
-        if (linux.errno(ioSetup(aio_depth, &ctx)) != .SUCCESS) return error.AioUnavailable;
-        errdefer _ = ioDestroy(ctx);
-        const iocbs = try gpa.alloc(Iocb, aio_depth);
-        errdefer gpa.free(iocbs);
-        const ptrs = try gpa.alloc(*Iocb, aio_depth);
-        errdefer gpa.free(ptrs);
-        const events = try gpa.alloc(IoEvent, aio_depth);
-        return .{ .ctx = ctx, .iocbs = iocbs, .ptrs = ptrs, .events = events };
-    }
-
-    fn deinit(a: *AioCtx, gpa: std.mem.Allocator) void {
-        _ = ioDestroy(a.ctx);
-        gpa.free(a.iocbs);
-        gpa.free(a.ptrs);
-        gpa.free(a.events);
-        a.* = undefined;
-    }
-
-    const ReadReq = struct {
-        file_off: u64,
-        io_bytes: u32,
-        dst_host: [*]u8,
-    };
-
-    const AsyncState = struct {
-        fd: linux.fd_t,
-        reqs: []const ReadReq,
-        req_idx: usize = 0,
-        req_off: usize = 0,
-        in_flight: usize = 0,
-        next_slot: usize = 0,
-        total_bytes: u64 = 0,
-    };
-
-    /// Non-blocking start of batched O_DIRECT AIO reads: submits up to `aio_depth` 1 MiB sub-IOCBs immediately
-    /// without waiting for completions so GPU can execute Pool A hit experts in parallel with NVMe DMA.
-    fn startAsync(a: *AioCtx, fd: linux.fd_t, reqs: []const ReadReq) !AsyncState {
-        var st: AsyncState = .{ .fd = fd, .reqs = reqs };
-        var pending_sub: usize = 0;
-        while (st.req_idx < reqs.len and st.in_flight < aio_depth) {
-            const req = reqs[st.req_idx];
-            const chunk = @min(sub_io_bytes, req.io_bytes - st.req_off);
-            const idx = st.next_slot % aio_depth;
-            a.iocbs[idx] = .{
-                .data = @intCast(chunk),
-                .lio_opcode = cmd_pread,
-                .fildes = @intCast(fd),
-                .buf = @intFromPtr(req.dst_host + st.req_off),
-                .nbytes = chunk,
-                .offset = @intCast(req.file_off + st.req_off),
-            };
-            a.ptrs[pending_sub] = &a.iocbs[idx];
-            pending_sub += 1;
-            st.next_slot += 1;
-            st.in_flight += 1;
-            st.total_bytes += chunk;
-            st.req_off += chunk;
-            if (st.req_off >= req.io_bytes) {
-                st.req_idx += 1;
-                st.req_off = 0;
-            }
-            if (pending_sub >= 64 or st.in_flight == aio_depth) {
-                try a.flushSubmit(&pending_sub);
-            }
-        }
-        if (pending_sub > 0) try a.flushSubmit(&pending_sub);
-        return st;
-    }
-
-    /// Submit any remaining sub-IOCBs (if reqs exceeded aio_depth) and reap all completions.
-    fn finishAsync(a: *AioCtx, st: *AsyncState) !u64 {
-        var pending_sub: usize = 0;
-        var batch_start: usize = 0;
-        while (st.req_idx < st.reqs.len) {
-            const req = st.reqs[st.req_idx];
-            const chunk = @min(sub_io_bytes, req.io_bytes - st.req_off);
-            if (st.in_flight == aio_depth) {
-                if (pending_sub > 0) try a.flushSubmit(&pending_sub);
-                try a.submitAndReap(&batch_start, st.next_slot, &st.in_flight, 1);
-            }
-            const idx = st.next_slot % aio_depth;
-            a.iocbs[idx] = .{
-                .data = @intCast(chunk),
-                .lio_opcode = cmd_pread,
-                .fildes = @intCast(st.fd),
-                .buf = @intFromPtr(req.dst_host + st.req_off),
-                .nbytes = chunk,
-                .offset = @intCast(req.file_off + st.req_off),
-            };
-            a.ptrs[pending_sub] = &a.iocbs[idx];
-            pending_sub += 1;
-            st.next_slot += 1;
-            st.in_flight += 1;
-            st.total_bytes += chunk;
-            st.req_off += chunk;
-            if (st.req_off >= req.io_bytes) {
-                st.req_idx += 1;
-                st.req_off = 0;
-            }
-            if (pending_sub >= 64 or st.in_flight == aio_depth) {
-                try a.flushSubmit(&pending_sub);
-            }
-        }
-        if (pending_sub > 0) try a.flushSubmit(&pending_sub);
-        while (st.in_flight > 0) {
-            const got = ioGetevents(a.ctx, st.in_flight, @min(st.in_flight, aio_depth), a.events.ptr, null);
-            if (got < 0) {
-                if (got == -@as(isize, @intFromEnum(linux.E.INTR))) continue;
-                return error.AioReadFailed;
-            }
-            const n: usize = @intCast(got);
-            for (a.events[0..n]) |ev| {
-                if (ev.res != @as(i64, @intCast(ev.data))) return error.AioShortRead;
-            }
-            st.in_flight -= n;
-        }
-        return st.total_bytes;
-    }
-
-    /// Issue all reads in `reqs` via O_DIRECT Linux AIO (split into 1 MiB sub-IOCBs for QD=16+ NVMe saturation).
-    fn readAll(a: *AioCtx, fd: linux.fd_t, reqs: []const ReadReq) !u64 {
-        var total_bytes: u64 = 0;
-        var in_flight: usize = 0;
-        var next_slot: usize = 0;
-        var pending_sub: usize = 0;
-
-        // First count total sub-IOCBs needed and submit in waves up to aio_depth
-        var batch_start: usize = 0;
-        for (reqs) |req| {
-            var off: usize = 0;
-            while (off < req.io_bytes) {
-                const chunk = @min(sub_io_bytes, req.io_bytes - off);
-                if (in_flight == aio_depth) {
-                    try a.submitAndReap(&batch_start, next_slot, &in_flight, 1);
-                }
-                const idx = next_slot % aio_depth;
-                a.iocbs[idx] = .{
-                    .data = @intCast(chunk),
-                    .lio_opcode = cmd_pread,
-                    .fildes = @intCast(fd),
-                    .buf = @intFromPtr(req.dst_host + off),
-                    .nbytes = chunk,
-                    .offset = @intCast(req.file_off + off),
-                };
-                a.ptrs[pending_sub] = &a.iocbs[idx];
-                pending_sub += 1;
-                next_slot += 1;
-                in_flight += 1;
-                total_bytes += chunk;
-                off += chunk;
-
-                if (pending_sub >= 64 or in_flight == aio_depth) {
-                    try a.flushSubmit(&pending_sub);
-                }
-            }
-        }
-        if (pending_sub > 0) try a.flushSubmit(&pending_sub);
-        while (in_flight > 0) {
-            const got = ioGetevents(a.ctx, in_flight, @min(in_flight, aio_depth), a.events.ptr, null);
-            if (got < 0) {
-                if (got == -@as(isize, @intFromEnum(linux.E.INTR))) continue;
-                return error.AioReadFailed;
-            }
-            const n: usize = @intCast(got);
-            for (a.events[0..n]) |ev| {
-                if (ev.res != @as(i64, @intCast(ev.data))) return error.AioShortRead;
-            }
-            in_flight -= n;
-        }
-        return total_bytes;
-    }
-
-    fn flushSubmit(a: *AioCtx, pending: *usize) !void {
-        var sent: usize = 0;
-        const total = pending.*;
-        while (sent < total) {
-            const r = ioSubmit(a.ctx, total - sent, a.ptrs.ptr + sent);
-            if (r < 0) {
-                if (r == -@as(isize, @intFromEnum(linux.E.AGAIN))) {
-                    // Reap at least 1 completion to make ring space
-                    var ev: [16]IoEvent = undefined;
-                    const g = ioGetevents(a.ctx, 1, ev.len, &ev, null);
-                    if (g < 0 and g != -@as(isize, @intFromEnum(linux.E.INTR))) return error.AioSubmitFailed;
-                    continue;
-                }
-                return error.AioSubmitFailed;
-            }
-            sent += @intCast(r);
-        }
-        pending.* = 0;
-    }
-
-    fn submitAndReap(a: *AioCtx, _: *usize, _: usize, in_flight: *usize, min_reap: usize) !void {
-        const g = ioGetevents(a.ctx, min_reap, @min(in_flight.*, aio_depth), a.events.ptr, null);
-        if (g < 0) {
-            if (g == -@as(isize, @intFromEnum(linux.E.INTR))) return;
-            return error.AioReadFailed;
-        }
-        const n: usize = @intCast(g);
-        for (a.events[0..n]) |ev| {
-            if (ev.res != @as(i64, @intCast(ev.data))) return error.AioShortRead;
-        }
-        in_flight.* -= n;
-    }
-};
-
-const Chunk = struct {
-    host: []align(page_size) u8,
-    dev: u64,
-    slots: u32,
-};
-
-const SlabPool = struct {
-    chunks: []Chunk,
-    slot_stride: usize,
-    slots_per_chunk: u32,
-    total_slots: u32,
-
-    fn alloc(gpa: std.mem.Allocator, d: *const cuda.Driver, want_slots: u32, slot_stride: usize) !SlabPool {
-        const spc: u32 = @max(1, @as(u32, @intCast(chunk_target_bytes / slot_stride)));
-        const n_chunks: usize = (want_slots + spc - 1) / spc;
-        const chunks = try gpa.alloc(Chunk, n_chunks);
-        var built: usize = 0;
-        errdefer {
-            for (chunks[0..built]) |ch| {
-                _ = d.api.cuMemHostUnregister(ch.host.ptr);
-                std.posix.munmap(ch.host);
-            }
-            gpa.free(chunks);
-        }
-        var rem: u32 = want_slots;
-        for (0..n_chunks) |i| {
-            const take = @min(rem, spc);
-            const bytes = @as(usize, take) * slot_stride;
-            const mem = try std.posix.mmap(
-                null,
-                bytes,
-                .{ .READ = true, .WRITE = true },
-                .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
-                -1,
-                0,
-            );
-            errdefer std.posix.munmap(mem);
-            try d.check(d.api.cuMemHostRegister_v2(mem.ptr, bytes, cu_memhostregister_devicemap), "cuMemHostRegister(slab)");
-            var dev: cuda.abi.DevicePtr = 0;
-            try d.check(d.api.cuMemHostGetDevicePointer_v2(&dev, mem.ptr, 0), "cuMemHostGetDevicePointer(slab)");
-            chunks[i] = .{ .host = mem, .dev = dev, .slots = take };
-            built += 1;
-            rem -= take;
-        }
-        return .{ .chunks = chunks, .slot_stride = slot_stride, .slots_per_chunk = spc, .total_slots = want_slots };
-    }
-
-    fn deinit(p: *SlabPool, gpa: std.mem.Allocator, d: *const cuda.Driver) void {
-        for (p.chunks) |ch| {
-            _ = d.api.cuMemHostUnregister(ch.host.ptr);
-            std.posix.munmap(ch.host);
-        }
-        gpa.free(p.chunks);
-        p.* = undefined;
-    }
-
-    inline fn hostPtr(p: *const SlabPool, slot: u32) [*]u8 {
-        const ci = slot / p.slots_per_chunk;
-        const si = slot % p.slots_per_chunk;
-        return p.chunks[ci].host.ptr + @as(usize, si) * p.slot_stride;
-    }
-
-    inline fn devPtr(p: *const SlabPool, slot: u32) u64 {
-        const ci = slot / p.slots_per_chunk;
-        const si = slot % p.slots_per_chunk;
-        return p.chunks[ci].dev + @as(u64, si) * p.slot_stride;
-    }
-};
-
-const SlotMeta = struct {
-    key: u32 = none, // L * num_experts + e
-    freq: u16 = 0,
-    pin_gen: u64 = 0,
-};
-
 const PrefetchHalf = struct {
     layer: u32 = none,
     ready: bool = false,
     failed: bool = false,
-    // Maps expert e -> Pool B slot index within this half (or none if resident in Pool A)
-    cold_slot: []u32 = &.{},
+    // Maps expert e -> its byte offset in this Pool B half (or none64 if resident in Pool V / Pool A)
+    cold_off: []u64 = &.{},
     ev_gpu_done: ?cuda.Event = null,
     ev_recorded: bool = false,
+    /// Its pointer tables were handed to a layer's routed kernels and no completion event covers them yet.
+    staged: bool = false,
     nvme_bytes: u64 = 0,
     nvme_ns: u64 = 0,
 };
@@ -425,22 +74,18 @@ pub const Slab = struct {
     d: *const cuda.Driver,
     num_layers: u32,
     num_experts: u32,
-    slot_stride: usize,
-    fd: linux.fd_t,
+    fd: core.fd_t,
     entries: []Entry, // [num_layers * num_experts]
 
-    // Pool A: hot decode LFU-Clock cache (protected from prefill eviction)
-    pool_a: SlabPool,
-    slots: []SlotMeta, // [pool_a.total_slots]
-    resident: []u32, // [num_layers * num_experts] -> slot_id or none
-    layer_resident: []u32, // [num_layers] count of Pool A slots per layer
-    min_per_layer: u32, // invariant: layer_resident[L] >= min_per_layer so Pool B half never overflows
-    clock_hand: u32 = 0,
+    // Pool V (VRAM) + Pool A (DEVICEMAP RAM) in 1 or 2 size classes; `res.res.resident[key]` packs pool, class and slot.
+    // Invariant: every layer keeps >= res.floor(L, c) residents per class so a Pool B half never overflows.
+    plan: core.SizeClassPlan,
+    res: core.Residency,
+    pools: core.Pools,
     gen: u64 = 1,
 
-    // Pool B: 2-half double-buffered prefill streaming ring
-    pool_b: [2]SlabPool,
-    pool_b_half_slots: u32,
+    // Pool B: 2-half double-buffered prefill streaming ring (byte-bump, per-expert offsets)
+    pool_b: [2]core.ByteSlab,
     pf: [2]PrefetchHalf = .{ .{}, .{} },
 
     // Decode AIO (main thread) and Prefill AIO (background thread)
@@ -466,6 +111,7 @@ pub const Slab = struct {
     pf_pick_host: []i32, // sparse prefill picks (sparse_prefill_max_rows * 8)
     tp_shadow: []u64, // [3 * num_experts] reusable host pointer table buffer (prefill)
     reqs_buf: []AioCtx.ReadReq,
+    pf_reqs: []AioCtx.ReadReq, // the prefetch worker's (allocated at init: the worker never allocates)
     seen_bits: []u64, // bitset for deduping experts in a layer
 
     // Zero-copy DEVICEMAP decode pointer tables s.L{L}.ex.tp_{g,u,d} + low-latency event spin-wait
@@ -507,6 +153,7 @@ pub const Slab = struct {
     la_stop: bool = false,
     la_busy: bool = false,
     la_done: std.atomic.Value(bool) = .init(true),
+    la_failed: bool = false, // the last look-ahead read failed (set under la_mu by the worker)
     la_thread: ?std.Thread = null,
     la_active: bool = false,
     la_layer: u32 = none,
@@ -534,6 +181,8 @@ pub const Slab = struct {
     // Stats
     dec_calls: u64 = 0,
     dec_hits: u64 = 0,
+    dec_vram_hits: u64 = 0,
+    dec_promotions: u64 = 0,
     dec_misses: u64 = 0,
     dec_nvme_bytes: u64 = 0,
     dec_nvme_ns: u64 = 0,
@@ -542,246 +191,171 @@ pub const Slab = struct {
     pf_misses: u64 = 0,
     pf_wait_ns: u64 = 0,
 
-    pub fn cacheGibEnv() !?f64 {
-        const raw = @import("sys").environment.rawText("TF_DSV41_EXPERT_CACHE_GIB") orelse return null;
-        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-        if (trimmed.len == 0) return null;
-        const v = try std.fmt.parseFloat(f64, trimmed);
-        if (!std.math.isFinite(v) or v <= 0) return null;
-        return v;
-    }
+    pub const cacheGibEnv = core.cacheGibEnv;
 
     pub fn packDirEnv(a: std.mem.Allocator, model_dir: []const u8) ![]u8 {
-        if (@import("sys").environment.rawText("TF_DSV41_EXPERT_PACK")) |raw| {
-            const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-            if (trimmed.len > 0) return try a.dupe(u8, trimmed);
+        return core.packDirEnv(a, model_dir, ".dsv41-nvme-experts");
+    }
+
+    /// One pass over every backbone expert in key order: its three trellis parts (w1, w3, w2) read through `pack`
+    /// into its zero-padded run (`lays`), which is hashed and, given `w`, appended to the pack. Returns the content
+    /// hash: Blake3 over the geometry, every expert tensor's name, shard name, offset, bytes and span, then every run,
+    /// i.e. the exact bytes a pack of this checkpoint stores, so a pass that writes `w` proves what it wrote. Any
+    /// read error fails the boot: no metadata-only shortcut, so a same-size, same-mtime weight swap hashes differently.
+    fn expertPass(gpa: std.mem.Allocator, io: std.Io, pack: *const Pack, by_index: anytype, lays: []const core.Layout, num_experts: u32, w: ?*core.PackWriter) ![32]u8 {
+        const num_layers: u32 = @intCast(by_index.len);
+        var h = std.crypto.hash.Blake3.init(.{});
+        h.update(magic);
+        h.update(std.mem.asBytes(&[_]u32{ num_layers, num_experts }));
+        var name_buf: [256]u8 = undefined;
+        for (by_index) |lp| {
+            h.update(std.mem.asBytes(&lp.?.index));
+            for (lp.?.experts[0..3]) |*ex| {
+                const x = &ex.form.exl3;
+                for (x.prefixes[0..num_experts], x.parts[0..num_experts]) |prefix, part| {
+                    const info = try pack.need(try std.fmt.bufPrint(&name_buf, "{s}.trellis", .{prefix}));
+                    const sp = part.trellis;
+                    h.update(prefix);
+                    h.update(pack.files.items[info.file]);
+                    h.update(std.mem.asBytes(&[_]u64{ info.start, info.nbytes, sp.offset, sp.len, sp.stride, sp.count }));
+                }
+            }
         }
-        return std.fs.path.join(a, &.{ model_dir, ".dsv41-nvme-experts" });
+        var buf: []u8 = &.{};
+        defer gpa.free(buf);
+        var done: u64 = 0;
+        const t0 = core.monotonicNs();
+        for (by_index, 0..) |lp, L| {
+            const x = &lp.?.experts; // w1, w2, w3
+            for (0..num_experts) |e| {
+                const lay = lays[L * num_experts + e];
+                if (lay.io_bytes > buf.len) {
+                    const grown = try gpa.alloc(u8, lay.io_bytes);
+                    gpa.free(buf);
+                    buf = grown;
+                }
+                const run_bytes = buf[0..lay.io_bytes];
+                @memset(run_bytes, 0);
+                for ([_]usize{ 0, 2, 1 }, lay.offs) |xi, off| {
+                    const ex = &x[xi].form.exl3;
+                    const sp = ex.parts[e].trellis;
+                    try pack.read(io, try pack.need(try std.fmt.bufPrint(&name_buf, "{s}.trellis", .{ex.prefixes[e]})), sp, run_bytes[off..][0..@intCast(sp.bytes())]);
+                }
+                h.update(run_bytes);
+                if (w) |wr| try wr.add(run_bytes, lay);
+                done += lay.io_bytes;
+            }
+            if ((L + 1) % 8 == 0 or L + 1 == num_layers) {
+                log.info("expert_slab: {s} layer {d}/{d} ({d:.2} GiB, {d:.1}s)", .{ if (w != null) "packed" else "hashed", L + 1, num_layers, core.gib(done), @as(f64, @floatFromInt(core.monotonicNs() - t0)) / 1e9 });
+            }
+        }
+        var out: [32]u8 = undefined;
+        h.final(&out);
+        return out;
     }
 
-    fn alignUp(v: usize, al: usize) usize {
-        return (v + al - 1) & ~(al - 1);
-    }
-
-    /// Ensure `experts.nvme` and `experts.idx` exist for backbone layers 0..num_layers-1; build if missing.
-    fn ensurePack(gpa: std.mem.Allocator, io: std.Io, pack_dir: []const u8, pack: *const Pack, pl: *const plan.Plan, cfg: *const Config) !struct { hdr: Header, entries: []Entry, nvme_path: []u8 } {
-        const cwd = std.Io.Dir.cwd();
-        try cwd.createDirPath(io, pack_dir);
-        const idx_path = try std.fs.path.join(gpa, &.{ pack_dir, "experts.idx" });
-        defer gpa.free(idx_path);
-        const nvme_path = try std.fs.path.join(gpa, &.{ pack_dir, "experts.nvme" });
-        errdefer gpa.free(nvme_path);
-
+    /// The pack of this checkpoint's backbone experts (`experts.<hash16>.{nvme,idx}`): opened when one with its content
+    /// hash exists, else built in a second streaming pass and published only if that pass reproduced the hash (the
+    /// checkpoint did not change in between); either way every entry must have exactly the checkpoint's expert
+    /// layout. Every backbone layer must be in the plan.
+    fn ensurePack(gpa: std.mem.Allocator, io: std.Io, pack_dir: []const u8, pack: *const Pack, pl: *const plan.Plan, cfg: *const Config) !core.Opened {
         const num_layers: u32 = cfg.layers;
         const num_experts: u32 = cfg.expertsOf(0).count;
-        const total_ex: usize = @as(usize, num_layers) * num_experts;
+        const total: usize = @as(usize, num_layers) * num_experts;
 
-        // Try opening existing valid pack first
-        if (cwd.readFileAlloc(io, idx_path, gpa, .limited(64 << 20))) |idx_bytes| {
-            defer gpa.free(idx_bytes);
-            if (idx_bytes.len == @sizeOf(Header) + total_ex * @sizeOf(Entry)) {
-                const hdr = std.mem.bytesToValue(Header, idx_bytes[0..@sizeOf(Header)]);
-                if (std.mem.eql(u8, &hdr.magic, magic) and hdr.num_layers == num_layers and hdr.num_experts == num_experts) {
-                    if (cwd.statFile(io, nvme_path, .{})) |st| {
-                        if (st.size == hdr.total_nvme_bytes) {
-                            const entries = try gpa.alloc(Entry, total_ex);
-                            @memcpy(std.mem.sliceAsBytes(entries), idx_bytes[@sizeOf(Header)..]);
-                            log.info("expert_slab: opened existing pack {s} ({d:.2} GiB, {d}x{d} experts, max slot {d:.2} MiB)", .{
-                                nvme_path,
-                                @as(f64, @floatFromInt(hdr.total_nvme_bytes)) / (1 << 30),
-                                num_layers,
-                                num_experts,
-                                @as(f64, @floatFromInt(hdr.max_io_bytes)) / (1 << 20),
-                            });
-                            return .{ .hdr = hdr, .entries = entries, .nvme_path = nvme_path };
-                        }
-                    } else |_| {}
-                }
-            }
-        } else |_| {}
-
-        // Pack does not exist yet: build it once in a streaming pass (~12 MiB host buffer)
-        log.info("expert_slab: building 4K-aligned NVMe expert pack at {s} ({d} layers x {d} experts)...", .{ nvme_path, num_layers, num_experts });
-        const t0 = std.Io.Clock.awake.now(io).toNanoseconds();
-        const nvme_tmp = try std.fs.path.join(gpa, &.{ pack_dir, "experts.nvme.tmp" });
-        defer gpa.free(nvme_tmp);
-        const idx_tmp = try std.fs.path.join(gpa, &.{ pack_dir, "experts.idx.tmp" });
-        defer gpa.free(idx_tmp);
-
-        const entries = try gpa.alloc(Entry, total_ex);
-        errdefer gpa.free(entries);
-
-        var nvme_file = try cwd.createFile(io, nvme_tmp, .{ .truncate = true });
-        defer nvme_file.close(io);
-
-        var max_io: u32 = 0;
-        var file_off: u64 = 0;
-        var buf: []u8 = try gpa.alloc(u8, 16 << 20);
-        defer gpa.free(buf);
-        var name_buf: [256]u8 = undefined;
-
-        for (pl.layers) |*lp| {
-            if (lp.index >= num_layers) continue; // skip DSpark MTP layers (kept resident)
-            const ex_w1 = &lp.experts[0].form.exl3;
-            const ex_w2 = &lp.experts[1].form.exl3;
-            const ex_w3 = &lp.experts[2].form.exl3;
-            if (ex_w1.parts.len != num_experts) return error.BadExpertCount;
-
-            for (0..num_experts) |e| {
-                const b1: usize = @intCast(ex_w1.parts[e].trellis.bytes());
-                const b3: usize = @intCast(ex_w3.parts[e].trellis.bytes());
-                const b2: usize = @intCast(ex_w2.parts[e].trellis.bytes());
-                const w1_off: usize = 0;
-                const w3_off: usize = alignUp(w1_off + b1, 64);
-                const w2_off: usize = alignUp(w3_off + b3, 64);
-                const io_len: usize = alignUp(w2_off + b2, page_size);
-                if (io_len > buf.len) {
-                    gpa.free(buf);
-                    buf = try gpa.alloc(u8, io_len);
-                }
-                @memset(buf[0..io_len], 0);
-                try pack.read(io, try pack.need(try std.fmt.bufPrint(&name_buf, "{s}.trellis", .{ex_w1.prefixes[e]})), ex_w1.parts[e].trellis, buf[w1_off..][0..b1]);
-                try pack.read(io, try pack.need(try std.fmt.bufPrint(&name_buf, "{s}.trellis", .{ex_w3.prefixes[e]})), ex_w3.parts[e].trellis, buf[w3_off..][0..b3]);
-                try pack.read(io, try pack.need(try std.fmt.bufPrint(&name_buf, "{s}.trellis", .{ex_w2.prefixes[e]})), ex_w2.parts[e].trellis, buf[w2_off..][0..b2]);
-                try nvme_file.writePositionalAll(io, buf[0..io_len], file_off);
-
-                entries[@as(usize, lp.index) * num_experts + e] = .{
-                    .file_off = file_off,
-                    .io_bytes = @intCast(io_len),
-                    .w1_off = @intCast(w1_off),
-                    .w3_off = @intCast(w3_off),
-                    .w2_off = @intCast(w2_off),
-                };
-                file_off += io_len;
-                if (io_len > max_io) max_io = @intCast(io_len);
-            }
-            if ((lp.index + 1) % 8 == 0 or lp.index + 1 == num_layers) {
-                log.info("expert_slab: packed layer {d}/{d} ({d:.2} GiB written)", .{ lp.index + 1, num_layers, @as(f64, @floatFromInt(file_off)) / (1 << 30) });
-            }
-        }
-        try nvme_file.sync(io);
-
-        const hdr: Header = .{
-            .num_layers = num_layers,
-            .num_experts = num_experts,
-            .max_io_bytes = max_io,
-            .total_nvme_bytes = file_off,
+        // The plan's backbone layers by index (TF_DSV41_LAYERS or a staged plan may omit some; DSpark MTP layers,
+        // index >= num_layers, stay resident) and every expert's layout from them.
+        const LayerPlan = std.meta.Elem(@TypeOf(pl.layers));
+        const by_index = try gpa.alloc(?*const LayerPlan, num_layers);
+        defer gpa.free(by_index);
+        @memset(by_index, null);
+        for (pl.layers) |*lp| if (lp.index < num_layers) {
+            by_index[lp.index] = lp;
         };
-        var idx_file = try cwd.createFile(io, idx_tmp, .{ .truncate = true });
-        defer idx_file.close(io);
-        try idx_file.writePositionalAll(io, std.mem.asBytes(&hdr), 0);
-        try idx_file.writePositionalAll(io, std.mem.sliceAsBytes(entries), @sizeOf(Header));
-        try idx_file.sync(io);
+        for (by_index, 0..) |lp, L| if (lp == null) {
+            log.err("expert_slab: backbone layer {d} is not in the plan; the expert pack needs all {d}", .{ L, num_layers });
+            return error.IncompletePack;
+        };
+        const lays = try gpa.alloc(core.Layout, total);
+        defer gpa.free(lays);
+        for (by_index, 0..) |lp, L| {
+            for (lp.?.experts[0..3]) |*ex| if (ex.form.exl3.parts.len != num_experts or ex.form.exl3.prefixes.len < num_experts) return error.BadExpertCount;
+            const x = &lp.?.experts;
+            for (0..num_experts) |e| lays[L * num_experts + e] = core.expertLayout(.{
+                @intCast(x[0].form.exl3.parts[e].trellis.bytes()),
+                @intCast(x[2].form.exl3.parts[e].trellis.bytes()),
+                @intCast(x[1].form.exl3.parts[e].trellis.bytes()),
+            });
+        }
 
-        try cwd.rename(nvme_tmp, cwd, nvme_path, io);
-        try cwd.rename(idx_tmp, cwd, idx_path, io);
-        const secs = @as(f64, @floatFromInt(std.Io.Clock.awake.now(io).toNanoseconds() - t0)) / 1e9;
-        log.info("expert_slab: pack complete ({d:.2} GiB in {d:.1}s, {d:.2} GB/s)", .{
-            @as(f64, @floatFromInt(file_off)) / (1 << 30),
-            secs,
-            @as(f64, @floatFromInt(file_off)) / 1e9 / @max(secs, 0.001),
-        });
-        return .{ .hdr = hdr, .entries = entries, .nvme_path = nvme_path };
+        const hash = try expertPass(gpa, io, pack, by_index, lays, num_experts, null);
+        var o = (try core.openPack(gpa, io, pack_dir, "experts", magic, num_layers, num_experts, &hash)) orelse blk: {
+            var w = try core.PackWriter.create(gpa, io, pack_dir, "experts", total);
+            defer w.deinit(); // removes the temporaries unless published
+            const built = try expertPass(gpa, io, pack, by_index, lays, num_experts, &w);
+            if (!std.mem.eql(u8, &built, &hash)) {
+                log.err("expert_slab: the checkpoint's expert weights changed while the pack was built; not publishing it", .{});
+                return error.CheckpointChangedDuringPack;
+            }
+            try w.finish(magic, num_layers, num_experts, hash);
+            break :blk (try core.openPack(gpa, io, pack_dir, "experts", magic, num_layers, num_experts, &hash)) orelse return error.PackPublishFailed;
+        };
+        if (!core.layoutsMatch(o.entries, lays)) {
+            log.err("expert_slab: pack entries disagree with the checkpoint's expert layouts", .{});
+            o.deinit(gpa);
+            return error.PackLayoutMismatch;
+        }
+        return o;
     }
 
     pub fn init(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, model_dir: []const u8, pack: *const Pack, pl: *const plan.Plan, cfg: *const Config, cache_gib: f64) !*Slab {
         const pack_dir = try packDirEnv(gpa, model_dir);
         defer gpa.free(pack_dir);
 
-        const packed_info = try ensurePack(gpa, io, pack_dir, pack, pl, cfg);
-        defer gpa.free(packed_info.nvme_path);
-        const entries = packed_info.entries;
+        const opened = try ensurePack(gpa, io, pack_dir, pack, pl, cfg);
+        const entries = opened.entries;
         errdefer gpa.free(entries);
+        const fd = opened.fd;
+        errdefer core.closeFd(fd);
 
-        const num_layers = packed_info.hdr.num_layers;
-        const num_experts = packed_info.hdr.num_experts;
+        const num_layers = opened.hdr.num_layers;
+        const num_experts = opened.hdr.num_experts;
         const total_ex: usize = @as(usize, num_layers) * num_experts;
-        const slot_stride: usize = alignUp(packed_info.hdr.max_io_bytes, page_size);
 
-        // Open experts.nvme with O_RDONLY | O_DIRECT
-        const path_z = try gpa.allocSentinel(u8, packed_info.nvme_path.len, 0);
-        defer gpa.free(path_z);
-        @memcpy(path_z, packed_info.nvme_path);
-        const open_rc = linux.open(path_z.ptr, .{ .ACCMODE = .RDONLY, .DIRECT = true }, 0);
-        if (linux.errno(open_rc) != .SUCCESS) return error.OpenDirectFailed;
-        const fd: linux.fd_t = @intCast(open_rc);
-        errdefer _ = linux.close(fd);
-
-        // Compute Pool A (hot decode cache) and Pool B (2-half prefill ring) slot counts
-        const budget_bytes: u64 = @intFromFloat(cache_gib * @as(f64, 1 << 30));
-        const budget_slots: u32 = @intCast(@min(@as(u64, total_ex), budget_bytes / slot_stride));
-
-        // Target Pool B half = max cold experts per layer; ensure Pool A + 2 * Pool B <= budget_slots
-        // If budget_slots >= total_ex, everything fits in Pool A (zero NVMe misses!)
-        var pool_a_slots: u32 = undefined;
-        var pool_b_half_slots: u32 = undefined;
-        var min_per_layer: u32 = undefined;
-        if (budget_slots >= total_ex) {
-            pool_a_slots = @intCast(total_ex);
-            pool_b_half_slots = 1;
-            min_per_layer = num_experts;
-        } else {
-            // Reserve 2 halves for Pool B such that min_per_layer + pool_b_half_slots == num_experts
-            // Let a = pool_a_slots / num_layers. Then cold = num_experts - a.
-            // We want: num_layers * a + 2 * (num_experts - a) <= budget_slots
-            // => a * (num_layers - 2) <= budget_slots - 2 * num_experts
-            const denom: i64 = @as(i64, num_layers) - 2;
-            const numer: i64 = @as(i64, budget_slots) - 2 * @as(i64, num_experts);
-            const per_layer_base: u32 = if (denom > 0 and numer > 0) @intCast(@min(@as(i64, num_experts - 1), @divFloor(numer, denom))) else 0;
-            // Give a small 10-slot flexibility margin per layer for LFU skew between layers
-            const flex: u32 = @min(per_layer_base / 4, 24);
-            min_per_layer = per_layer_base - flex;
-            pool_b_half_slots = num_experts - min_per_layer;
-            const max_a: u32 = if (budget_slots > 2 * pool_b_half_slots) budget_slots - 2 * pool_b_half_slots else 0;
-            pool_a_slots = @max(num_layers * min_per_layer, max_a);
-            if (pool_a_slots > total_ex) pool_a_slots = @intCast(total_ex);
-        }
-
-        log.info("expert_slab: budget={d:.1} GiB (slot={d:.2} MiB) -> Pool A={d}/{d} slots ({d:.1} GiB, {d:.1}% resident, min {d}/layer), Pool B=2x{d} slots ({d:.1} GiB)", .{
+        // Size classes and Pool V / Pool A / Pool B: Pool V from TF_DSV41_VRAM_CACHE_GIB (clamped against free VRAM
+        // less TF_DSV41_VRAM_RESERVE_GIB), Pool A + 2 Pool B halves from `cache_gib`. All resident: zero NVMe misses.
+        // Cleared by an AIO context's teardown below (errdefers unwind in reverse) when a poisoned one could not be
+        // destroyed: its reads may still land, so the pools stay mapped.
+        var pools_safe = true;
+        var sz = try core.Sized.init(gpa, d, "expert_slab", entries, num_layers, num_experts, cache_gib, 2);
+        errdefer if (pools_safe) sz.deinit(gpa, d) else sz.res.deinit(gpa);
+        const size_plan = sz.plan;
+        log.info("expert_slab: budget={d:.1} GiB -> {d}/{d} experts resident ({d:.1}%), Pool B=2x{d:.2} GiB", .{
             cache_gib,
-            @as(f64, @floatFromInt(slot_stride)) / (1 << 20),
-            pool_a_slots,
+            size_plan.residentSlots(),
             total_ex,
-            @as(f64, @floatFromInt(@as(u64, pool_a_slots) * slot_stride)) / (1 << 30),
-            100.0 * @as(f64, @floatFromInt(pool_a_slots)) / @as(f64, @floatFromInt(total_ex)),
-            min_per_layer,
-            pool_b_half_slots,
-            @as(f64, @floatFromInt(@as(u64, 2 * pool_b_half_slots) * slot_stride)) / (1 << 30),
+            100.0 * @as(f64, @floatFromInt(size_plan.residentSlots())) / @as(f64, @floatFromInt(total_ex)),
+            core.gib(size_plan.pool_b_half_bytes),
         });
 
-        var pool_a = try SlabPool.alloc(gpa, d, pool_a_slots, slot_stride);
-        errdefer pool_a.deinit(gpa, d);
-        var pool_b0 = try SlabPool.alloc(gpa, d, pool_b_half_slots, slot_stride);
-        errdefer pool_b0.deinit(gpa, d);
-        var pool_b1 = try SlabPool.alloc(gpa, d, pool_b_half_slots, slot_stride);
-        errdefer pool_b1.deinit(gpa, d);
+        var pool_b0 = try core.ByteSlab.alloc(d, size_plan.pool_b_half_bytes);
+        errdefer if (pools_safe) pool_b0.deinit(d);
+        var pool_b1 = try core.ByteSlab.alloc(d, size_plan.pool_b_half_bytes);
+        errdefer if (pools_safe) pool_b1.deinit(d);
 
         const s = try gpa.create(Slab);
         errdefer gpa.destroy(s);
 
-        const slots = try gpa.alloc(SlotMeta, pool_a_slots);
-        @memset(slots, .{});
-        const resident = try gpa.alloc(u32, total_ex);
-        @memset(resident, none);
-        const layer_res = try gpa.alloc(u32, num_layers);
-        @memset(layer_res, 0);
-        const cold0 = try gpa.alloc(u32, num_experts);
-        @memset(cold0, none);
-        const cold1 = try gpa.alloc(u32, num_experts);
-        @memset(cold1, none);
-        const freq_path_raw = try std.fs.path.join(gpa, &.{ pack_dir, "experts.freq" });
-        defer gpa.free(freq_path_raw);
-        const freq_path = try gpa.allocSentinel(u8, freq_path_raw.len, 0);
-        @memcpy(freq_path, freq_path_raw);
+        const cold0 = try gpa.alloc(u64, num_experts);
+        errdefer gpa.free(cold0);
+        @memset(cold0, core.none64);
+        const cold1 = try gpa.alloc(u64, num_experts);
+        errdefer gpa.free(cold1);
+        @memset(cold1, core.none64);
         const global_freq = try gpa.alloc(u16, total_ex);
-        @memset(global_freq, 0);
-        if (std.Io.Dir.cwd().readFileAlloc(io, freq_path, gpa, .limited(4 << 20))) |fb| {
-            defer gpa.free(fb);
-            if (fb.len == total_ex * @sizeOf(u16)) {
-                @memcpy(std.mem.sliceAsBytes(global_freq), fb);
-                log.info("expert_slab: loaded persisted LFU frequency table from {s}", .{freq_path});
-            }
-        } else |_| {}
+        errdefer gpa.free(global_freq);
+        const freq_path = try core.loadFreq(gpa, io, pack_dir, "experts", global_freq);
+        errdefer gpa.free(freq_path);
 
         // Pinned DEVICEMAP decode pick + wts buffers (zero driver staging copies)
         const pick_len: usize = max_graph_rows * 16;
@@ -894,31 +468,50 @@ pub const Slab = struct {
             log.info("expert_slab: rejected-draft LFU heat rollback ON (TF_DSV41_ACCEPT_HEAT=1, 100% lossless)", .{});
         }
 
+        var dec_aio = try AioCtx.init(gpa);
+        var dec_live: *AioCtx = &dec_aio; // s.dec_aio once moved there (warmLoad reads, and may poison, through it)
+        errdefer if (!dec_live.deinit(gpa)) {
+            pools_safe = false;
+        };
+        var pf_aio = try AioCtx.init(gpa); // pf_aio and la_aio read nothing during init
+        errdefer _ = pf_aio.deinit(gpa);
+        var la_aio = try AioCtx.init(gpa);
+        errdefer _ = la_aio.deinit(gpa);
+        const pf_pick_host = try gpa.alloc(i32, sparse_prefill_max_rows * 8);
+        errdefer gpa.free(pf_pick_host);
+        const tp_shadow = try gpa.alloc(u64, 3 * num_experts);
+        errdefer gpa.free(tp_shadow);
+        const reqs_buf = try gpa.alloc(AioCtx.ReadReq, num_experts);
+        errdefer gpa.free(reqs_buf);
+        const pf_reqs = try gpa.alloc(AioCtx.ReadReq, num_experts); // the prefetch worker's: it never allocates
+        errdefer gpa.free(pf_reqs);
+        const seen_bits = try gpa.alloc(u64, (num_experts + 63) / 64);
+        errdefer gpa.free(seen_bits);
+        const dec_tp_valid = try gpa.alloc(bool, num_layers);
+        errdefer gpa.free(dec_tp_valid);
+
         s.* = .{
             .gpa = gpa,
             .io = io,
             .d = d,
             .num_layers = num_layers,
             .num_experts = num_experts,
-            .slot_stride = slot_stride,
             .fd = fd,
             .entries = entries,
-            .pool_a = pool_a,
-            .slots = slots,
-            .resident = resident,
-            .layer_resident = layer_res,
-            .min_per_layer = min_per_layer,
+            .plan = size_plan,
+            .res = sz.res,
+            .pools = sz.pools,
             .pool_b = .{ pool_b0, pool_b1 },
-            .pool_b_half_slots = pool_b_half_slots,
-            .pf = .{ .{ .cold_slot = cold0 }, .{ .cold_slot = cold1 } },
-            .dec_aio = try AioCtx.init(gpa),
-            .pf_aio = try AioCtx.init(gpa),
+            .pf = .{ .{ .cold_off = cold0 }, .{ .cold_off = cold1 } },
+            .dec_aio = dec_aio,
+            .pf_aio = pf_aio,
             .pick_host = pick_host,
             .wts_host = wts_host,
-            .pf_pick_host = try gpa.alloc(i32, sparse_prefill_max_rows * 8),
-            .tp_shadow = try gpa.alloc(u64, 3 * num_experts),
-            .reqs_buf = try gpa.alloc(AioCtx.ReadReq, num_experts),
-            .seen_bits = try gpa.alloc(u64, (num_experts + 63) / 64),
+            .pf_pick_host = pf_pick_host,
+            .tp_shadow = tp_shadow,
+            .reqs_buf = reqs_buf,
+            .pf_reqs = pf_reqs,
+            .seen_bits = seen_bits,
             .dec_tp_host = dec_tp_host,
             .dec_tp_dev = tp_dev,
             .split_host = split_host,
@@ -939,57 +532,81 @@ pub const Slab = struct {
             .la_cnt_dev = la_cnt_dev,
             .la_gate_dev = la_gate_dev,
             .la_bias_dev = la_bias_dev,
-            .la_aio = try AioCtx.init(gpa),
+            .la_aio = la_aio,
             .accept_heat = accept_heat,
             .win_picks = win_picks,
             .freq_path = freq_path,
             .global_freq = global_freq,
-            .dec_tp_valid = try gpa.alloc(bool, num_layers),
+            .dec_tp_valid = dec_tp_valid,
         };
+        dec_live = &s.dec_aio;
         @memset(s.dec_tp_valid, false);
         s.dec_ev = try cuda.Event.init(d, false);
+        errdefer s.dec_ev.?.deinit();
         s.la_stream = try cuda.Stream.initPriority(d, .highest);
+        errdefer s.la_stream.?.deinit();
         s.la_ev = try cuda.Event.init(d, false);
+        errdefer s.la_ev.?.deinit();
         s.pf[0].ev_gpu_done = try cuda.Event.init(d, false);
+        errdefer s.pf[0].ev_gpu_done.?.deinit();
         s.pf[1].ev_gpu_done = try cuda.Event.init(d, false);
+        errdefer s.pf[1].ev_gpu_done.?.deinit();
 
-        // Pre-warm Pool A round-robin across all 40 layers so every layer starts with >= min_per_layer resident!
-        try s.warmPreload();
+        // Pre-warm Pool V + Pool A round-robin across all layers so every layer starts with >= its floor resident,
+        // each layer's hottest (persisted experts.freq) in Pool V
+        try s.pools.warmLoad(gpa, d, &s.res, s.entries, s.fd, &s.dec_aio, s.global_freq);
 
-        // Start background prefill prefetch thread + decode L->L+1 look-ahead thread
+        // Start background prefill prefetch thread + decode L->L+1 look-ahead thread (joined again on a failure)
         s.pf_thread = try std.Thread.spawn(.{}, prefetchWorker, .{s});
+        errdefer s.stopPrefetch();
         s.la_thread = try std.Thread.spawn(.{}, lookaheadWorker, .{s});
         return s;
     }
 
+    /// Stops and joins the prefill prefetch thread (after its current read, if any).
+    fn stopPrefetch(s: *Slab) void {
+        const th = s.pf_thread orelse return;
+        _ = std.c.pthread_mutex_lock(&s.pf_mu);
+        s.pf_stop = true;
+        _ = std.c.pthread_cond_broadcast(&s.pf_cv);
+        _ = std.c.pthread_mutex_unlock(&s.pf_mu);
+        th.join();
+        s.pf_thread = null;
+    }
+
+    /// Stops and joins the look-ahead thread.
+    fn stopLookahead(s: *Slab) void {
+        const th = s.la_thread orelse return;
+        _ = std.c.pthread_mutex_lock(&s.la_mu);
+        s.la_stop = true;
+        _ = std.c.pthread_cond_broadcast(&s.la_cv);
+        _ = std.c.pthread_mutex_unlock(&s.la_mu);
+        th.join();
+        s.la_thread = null;
+    }
+
     pub fn deinit(s: *Slab) void {
         s.drainLookahead();
+        s.drainPrefetch();
         s.saveFreq();
-        if (s.la_thread) |th| {
-            _ = std.c.pthread_mutex_lock(&s.la_mu);
-            s.la_stop = true;
-            _ = std.c.pthread_cond_broadcast(&s.la_cv);
-            _ = std.c.pthread_mutex_unlock(&s.la_mu);
-            th.join();
-        }
-        if (s.pf_thread) |th| {
-            _ = std.c.pthread_mutex_lock(&s.pf_mu);
-            s.pf_stop = true;
-            _ = std.c.pthread_cond_broadcast(&s.pf_cv);
-            _ = std.c.pthread_mutex_unlock(&s.pf_mu);
-            th.join();
-        }
+        s.stopLookahead();
+        s.stopPrefetch();
         if (s.la_ev) |*ev| ev.deinit();
         if (s.la_stream) |*st| st.deinit();
         if (s.dec_ev) |*ev| ev.deinit();
         if (s.pf[0].ev_gpu_done) |*ev| ev.deinit();
         if (s.pf[1].ev_gpu_done) |*ev| ev.deinit();
-        s.la_aio.deinit(s.gpa);
-        s.dec_aio.deinit(s.gpa);
-        s.pf_aio.deinit(s.gpa);
-        s.pool_b[1].deinit(s.gpa, s.d);
-        s.pool_b[0].deinit(s.gpa, s.d);
-        s.pool_a.deinit(s.gpa, s.d);
+        // A pool is unmapped only once every context that reads into it is torn down (Pool B: sparse prefill's
+        // dec_aio and the prefetch's pf_aio; Pool A: decode's dec_aio and look-ahead's la_aio).
+        const la_ok = s.la_aio.deinit(s.gpa);
+        const dec_ok = s.dec_aio.deinit(s.gpa);
+        const pf_ok = s.pf_aio.deinit(s.gpa);
+        if (dec_ok and pf_ok) {
+            s.pool_b[1].deinit(s.d);
+            s.pool_b[0].deinit(s.d);
+        } else log.err("expert_slab: Pool B stays mapped: a poisoned AIO context could not be destroyed", .{});
+        if (dec_ok and la_ok) s.pools.deinit(s.gpa, s.d) else log.err("expert_slab: Pool A/V stay mapped: a poisoned AIO context could not be destroyed", .{});
+        s.res.deinit(s.gpa);
         if (s.la_cnt_dev != 0) _ = s.d.api.cuMemFree_v2(s.la_cnt_dev);
         if (s.la_lg_dev != 0) _ = s.d.api.cuMemFree_v2(s.la_lg_dev);
         _ = s.d.api.cuMemFreeHost(@ptrCast(s.la_wts_host.ptr));
@@ -1001,7 +618,7 @@ pub const Slab = struct {
         _ = s.d.api.cuMemFreeHost(@ptrCast(s.dec_tp_host));
         _ = s.d.api.cuMemFreeHost(@ptrCast(s.wts_host.ptr));
         _ = s.d.api.cuMemFreeHost(@ptrCast(s.pick_host.ptr));
-        _ = linux.close(s.fd);
+        core.closeFd(s.fd);
         s.gpa.free(s.win_picks);
         s.gpa.free(s.la_bias_dev);
         s.gpa.free(s.la_gate_dev);
@@ -1009,14 +626,12 @@ pub const Slab = struct {
         s.gpa.free(s.global_freq);
         s.gpa.free(s.freq_path);
         s.gpa.free(s.seen_bits);
+        s.gpa.free(s.pf_reqs);
         s.gpa.free(s.reqs_buf);
         s.gpa.free(s.tp_shadow);
         s.gpa.free(s.pf_pick_host);
-        s.gpa.free(s.pf[1].cold_slot);
-        s.gpa.free(s.pf[0].cold_slot);
-        s.gpa.free(s.layer_resident);
-        s.gpa.free(s.resident);
-        s.gpa.free(s.slots);
+        s.gpa.free(s.pf[1].cold_off);
+        s.gpa.free(s.pf[0].cold_off);
         s.gpa.free(s.entries);
         const gpa = s.gpa;
         gpa.destroy(s);
@@ -1024,18 +639,7 @@ pub const Slab = struct {
 
     /// Thread-safe raw POSIX save of `experts.freq` (safe to invoke from CUDA Graph Host Node callback thread).
     fn saveFreq(s: *Slab) void {
-        const fd_rc = linux.open(s.freq_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
-        const fd_i: isize = @bitCast(fd_rc);
-        if (fd_i < 0) return;
-        const ffd: linux.fd_t = @intCast(fd_i);
-        defer _ = linux.close(ffd);
-        const bytes = std.mem.sliceAsBytes(s.global_freq);
-        var off: usize = 0;
-        while (off < bytes.len) {
-            const wr: isize = @bitCast(linux.write(ffd, bytes[off..].ptr, bytes.len - off));
-            if (wr <= 0) break;
-            off += @intCast(wr);
-        }
+        core.saveFreq(s.freq_path, s.global_freq);
     }
 
     inline fn decTpHost(s: *const Slab, L: u32, proj: usize) []u64 {
@@ -1074,71 +678,14 @@ pub const Slab = struct {
         log.info("expert_slab: rebound {d} decode pointer tables to zero-copy DEVICEMAP (CUDA Graph Host Nodes ready)", .{rebound});
     }
 
-    fn warmPreload(s: *Slab) !void {
-        const t0 = std.Io.Clock.awake.now(s.io).toNanoseconds();
-        var slot: u32 = 0;
-        var total_bytes: u64 = 0;
-        const per_layer: u32 = s.pool_a.total_slots / s.num_layers;
-        const extra: u32 = s.pool_a.total_slots % s.num_layers;
-
-        const order = try s.gpa.alloc(u32, s.num_experts);
-        defer s.gpa.free(order);
-
-        // Preload top-`want` hottest experts per layer (sorted by persisted global_freq), read in ascending file_off order for peak sequential NVMe speed!
-        for (0..s.num_layers) |L_us| {
-            const L: u32 = @intCast(L_us);
-            const want: u32 = @min(s.num_experts, per_layer + @as(u32, @intFromBool(L < extra)));
-            for (0..s.num_experts) |i| order[i] = @intCast(i);
-            const layer_freqs = s.global_freq[@as(usize, L) * s.num_experts ..][0..s.num_experts];
-            std.mem.sort(u32, order, layer_freqs, struct {
-                fn gt(freqs: []const u16, a: u32, b: u32) bool {
-                    if (freqs[a] != freqs[b]) return freqs[a] > freqs[b];
-                    return a < b;
-                }
-            }.gt);
-            // Sort chosen top-`want` by ascending expert index (= ascending file_off on NVMe)
-            std.mem.sort(u32, order[0..want], {}, std.sort.asc(u32));
-
-            var n_reqs: usize = 0;
-            for (order[0..want]) |e| {
-                const key = L * s.num_experts + e;
-                const ent = s.entries[key];
-                // Cap boot LFU priority to 3 (matching fresh miss admission) so hot live experts climb immediately
-                // while unused boot experts yield on round 1 instead of locking Pool A for 400 rounds.
-                const init_freq: u16 = @max(@as(u16, 1), @min(@as(u16, 3), layer_freqs[e] >> 4));
-                s.slots[slot] = .{ .key = key, .freq = init_freq, .pin_gen = 0 };
-                s.resident[key] = slot;
-                s.layer_resident[L] += 1;
-                s.reqs_buf[n_reqs] = .{
-                    .file_off = ent.file_off,
-                    .io_bytes = ent.io_bytes,
-                    .dst_host = s.pool_a.hostPtr(slot),
-                };
-                n_reqs += 1;
-                slot += 1;
-            }
-            if (n_reqs > 0) {
-                total_bytes += try s.dec_aio.readAll(s.fd, s.reqs_buf[0..n_reqs]);
-            }
-        }
-        const secs = @as(f64, @floatFromInt(std.Io.Clock.awake.now(s.io).toNanoseconds() - t0)) / 1e9;
-        log.info("expert_slab: warm-preloaded {d} experts ({d:.2} GiB in {d:.2}s = {d:.2} GB/s)", .{
-            slot,
-            @as(f64, @floatFromInt(total_bytes)) / (1 << 30),
-            secs,
-            @as(f64, @floatFromInt(total_bytes)) / 1e9 / @max(secs, 0.001),
-        });
-    }
-
     /// Initial pointer table for forms.build("s.L{d}.ex.tp_{g,u,d}"): resident slots get real dev ptrs, cold get slot 0 dummy (always populated before use).
     pub fn fillInitialTp(s: *const Slab, L: u32, proj_idx: u2, shared_ptr: u64, out: []u8) void {
         const Et: usize = s.num_experts;
-        const fallback_dev = s.pool_a.devPtr(0);
+        const fallback_dev = s.pools.fallbackDev();
         for (0..Et) |e| {
             const key = L * s.num_experts + @as(u32, @intCast(e));
             const ent = s.entries[key];
-            const sl = s.resident[key];
-            const base = if (sl != none) s.pool_a.devPtr(sl) else fallback_dev;
+            const base = s.baseOf(key, fallback_dev);
             const off: u64 = switch (proj_idx) {
                 0 => ent.w1_off,
                 1 => ent.w2_off,
@@ -1150,48 +697,99 @@ pub const Slab = struct {
         std.mem.writeInt(u64, out[8 * Et ..][0..8], shared_ptr, .little);
     }
 
-    /// Pick a victim slot from Pool A using LFU-Clock eviction while preserving `layer_resident >= min_per_layer` and `pin_gen != gen`.
-    fn pickVictim(s: *Slab, cur_gen: u64) u32 {
-        const n = s.pool_a.total_slots;
-        var best_slot: u32 = none;
-        var best_freq: u16 = std.math.maxInt(u16);
-        var scanned: u32 = 0;
-        const probe_limit: u32 = @min(n, 64);
+    /// Resident `key`'s GPU address (Pool V or Pool A), else `fallback`.
+    inline fn baseOf(s: *const Slab, key: u32, fallback: u64) u64 {
+        const l = s.res.resident[key];
+        return if (l != none) s.pools.devPtr(l) else fallback;
+    }
 
-        while (scanned < n) : (scanned += 1) {
-            const idx = s.clock_hand;
-            s.clock_hand = if (idx + 1 == n) 0 else idx + 1;
-            const meta = &s.slots[idx];
-            // Protect every expert hit or admitted within the last 2 full forward passes (80 layer calls)
-            // so layer L+1 never evicts an expert that layer L just streamed from NVMe.
-            if (meta.pin_gen != 0 and cur_gen -| meta.pin_gen < 80) continue;
-            if (meta.key == none) return idx;
-            const old_L = meta.key / s.num_experts;
-            if (s.layer_resident[old_L] <= s.min_per_layer) continue;
+    fn countHit(s: *Slab, l: core.Loc) void {
+        s.dec_hits += 1;
+        if (core.locKind(l) == .vram) s.dec_vram_hits += 1;
+    }
 
-            if (meta.freq < best_freq) {
-                best_freq = meta.freq;
-                best_slot = idx;
-                if (best_freq <= 1) break;
-            }
-            if (scanned >= probe_limit and best_slot != none) break;
+    /// Rewrites resident `key`'s DEVICEMAP decode pointers s.L{L}.ex.tp_{g,u,d}[e] from its current slot.
+    fn writeTp(s: *Slab, key: u32) void {
+        if (!s.dec_tp_bound) return;
+        const L = key / s.num_experts;
+        const e = key % s.num_experts;
+        const ent = s.entries[key];
+        const base = s.pools.devPtr(s.res.resident[key]);
+        s.decTpHost(L, 0)[e] = base + ent.w1_off;
+        s.decTpHost(L, 1)[e] = base + ent.w3_off;
+        s.decTpHost(L, 2)[e] = base + ent.w2_off;
+    }
+
+    /// `old_key` left its slot: its layer's decode table and any Pool B half prefetched for that layer are stale.
+    fn evicted(s: *Slab, old_key: u32) void {
+        if (old_key == none) return;
+        const old_L = old_key / s.num_experts;
+        s.dec_tp_valid[old_L] = false;
+        const old_half: u1 = @intCast(old_L & 1);
+        _ = std.c.pthread_mutex_lock(&s.pf_mu);
+        defer _ = std.c.pthread_mutex_unlock(&s.pf_mu);
+        if (s.pf[old_half].layer == old_L) s.pf[old_half].ready = false;
+    }
+
+    /// Cold misses `keys` into reserved Pool A slots `got` (LFU-Clock victims of their size class, never Pool V; the
+    /// old occupants evicted) and their read requests into `reqs`. Nothing is published until `commitMisses`.
+    fn reserveMisses(s: *Slab, keys: []const u32, got: []core.Admitted, reqs: []AioCtx.ReadReq, cur_gen: u64) !void {
+        if (keys.len == 0) return;
+        if (s.dec_aio.isPoisoned()) return error.AioContextPoisoned; // before evicting anything: the read would refuse
+        if (!s.res.reserveAll(keys, cur_gen, got)) return error.SlabNoVictim;
+        for (keys, got, reqs) |key, g, *rq| {
+            s.evicted(g.old_key);
+            const ent = s.entries[key];
+            rq.* = .{ .file_off = ent.file_off, .io_bytes = ent.io_bytes, .dst_host = s.pools.hostPtr(g.loc) };
         }
-        // Fallback if every unpinned layer hit min_per_layer (only possible if cur_L itself is below min_per_layer, which can't happen unless all slots are pinned)
-        if (best_slot == none) {
-            var i: u32 = 0;
-            while (i < n) : (i += 1) {
-                if (s.slots[i].pin_gen != cur_gen) {
-                    best_slot = i;
-                    break;
-                }
-            }
+    }
+
+    /// After their reads succeeded: the misses resident at freq=3 (a gentle admission that survives the first sweeps).
+    fn commitMisses(s: *Slab, keys: []const u32, got: []const core.Admitted, cur_gen: u64) void {
+        for (keys, got) |key, g| s.res.commit(key, g.loc, core.admit_freq, cur_gen);
+    }
+
+    /// After a failed read: the reserved slots freed (quarantined if the AIO context is poisoned: their DMA may still
+    /// land), nothing published (the error propagates).
+    fn failMisses(s: *Slab, got: []const core.Admitted) void {
+        for (got) |g| s.res.failRead(g.loc, s.dec_aio.isPoisoned());
+    }
+
+    /// Waits for the prefill prefetch thread to go idle: decode mutates residency only while nothing reads it.
+    fn drainPrefetch(s: *Slab) void {
+        _ = std.c.pthread_mutex_lock(&s.pf_mu);
+        while (s.pf_busy or s.pf_req_layer != none) _ = std.c.pthread_cond_wait(&s.pf_done_cv, &s.pf_mu);
+        _ = std.c.pthread_mutex_unlock(&s.pf_mu);
+    }
+
+    /// On a 0-miss decode call (the stream idle after the pick sync): at most one Pool A hit of this layer, the
+    /// hottest, swapped into Pool V when it leads the Pool V victim by core.promote_margin (both moved experts'
+    /// decode pointers rewritten; every layer's resident count unchanged).
+    fn promoteHottest(s: *Slab, L: u32, hit_ids: []const u32, cur_gen: u64) !void {
+        if (s.plan.vram_slots[0] + s.plan.vram_slots[1] == 0) return;
+        var best: core.Loc = none;
+        for (hit_ids) |e| {
+            if (e >= s.num_experts) continue; // shared expert
+            const l = s.res.resident[L * s.num_experts + e];
+            if (l == none or core.locKind(l) != .ram) continue;
+            if (best == none or s.res.meta(l).freq > s.res.meta(best).freq) best = l;
         }
-        return best_slot;
+        if (best == none) return;
+        const v = s.res.promotionTarget(best, cur_gen) orelse return;
+        const promoted = s.res.meta(best).key;
+        const demoted = s.res.meta(v).key;
+        try s.pools.promote(s.d, &s.res, s.entries, best, v);
+        s.writeTp(promoted);
+        if (demoted != none) s.writeTp(demoted);
+        memBarrier();
+        s.pf_loaded_gm_layer = .{ none, none };
+        s.dec_promotions += 1;
     }
 
     /// Decode hook: async DtoH of `pick` into pinned DEVICEMAP `pick_host`, low-latency spin-wait on cuEventQuery (~2 us),
     /// O_DIRECT Linux AIO straight into Pool A on misses, and direct CPU writes into DEVICEMAP s.L{L}.ex.tp_{g,u,d}.
     pub fn ensureDecode(s: *Slab, r: *run.Runner, c: *const calls.Call) !void {
+        s.drainPrefetch();
         s.drainLookahead();
         const pick_t = c.args[0].arg.t;
         const L: u32 = @intCast(c.args[4].arg.i);
@@ -1225,7 +823,7 @@ pub const Slab = struct {
         const cur_gen = s.gen;
         if ((cur_gen & 2047) == 0) {
             // Periodic LFU aging every ~51 rounds so topic switches (code <-> prose) adapt rapidly
-            for (s.slots) |*m| m.freq >>= 1;
+            s.res.age();
         }
 
         // Deduplicate picked routed experts (< num_experts)
@@ -1253,11 +851,10 @@ pub const Slab = struct {
         for (unique[0..n_unique]) |e| {
             const key = L * s.num_experts + e;
             if (s.global_freq[key] < std.math.maxInt(u16)) s.global_freq[key] += 1;
-            const sl = s.resident[key];
+            const sl = s.res.resident[key];
             if (sl != none) {
-                s.slots[sl].pin_gen = cur_gen;
-                if (s.slots[sl].freq < 64) s.slots[sl].freq += 1;
-                s.dec_hits += 1;
+                s.res.touch(sl, cur_gen);
+                s.countHit(sl);
             } else {
                 misses[n_misses] = e;
                 n_misses += 1;
@@ -1265,52 +862,36 @@ pub const Slab = struct {
             }
         }
 
-        // Allocate slots and issue one batched O_DIRECT AIO read for all misses
+        // Reserve slots and issue one batched O_DIRECT AIO read for all misses; publish them once it succeeded
         if (n_misses > 0) {
             s.pf_loaded_gm_layer = .{ none, none };
+            s.dec_tp_valid[L] = false;
             const t0 = monotonicNs();
-            for (misses[0..n_misses], 0..) |e, mi| {
-                const key = L * s.num_experts + e;
-                const ent = s.entries[key];
-                const victim = s.pickVictim(cur_gen);
-                const old_key = s.slots[victim].key;
-                if (old_key != none) {
-                    const old_L = old_key / s.num_experts;
-                    s.resident[old_key] = none;
-                    s.layer_resident[old_L] -= 1;
-                    s.dec_tp_valid[old_L] = false;
-                    // Invalidate Pool B half if it cached prefill cold-slots for old_L before this eviction
-                    const old_half: u1 = @intCast(old_L & 1);
-                    if (s.pf[old_half].layer == old_L) s.pf[old_half].ready = false;
-                }
-                // Gentle admission protection (freq=3): newly-active topic experts survive initial clock sweeps
-                s.slots[victim] = .{ .key = key, .freq = 3, .pin_gen = cur_gen };
-                s.resident[key] = victim;
-                s.layer_resident[L] += 1;
-                s.reqs_buf[mi] = .{
-                    .file_off = ent.file_off,
-                    .io_bytes = ent.io_bytes,
-                    .dst_host = s.pool_a.hostPtr(victim),
-                };
-            }
-            const rd_bytes = try s.dec_aio.readAll(s.fd, s.reqs_buf[0..n_misses]);
+            var keys: [512]u32 = undefined;
+            var got: [512]core.Admitted = undefined;
+            for (misses[0..n_misses], keys[0..n_misses]) |e, *k| k.* = L * s.num_experts + e;
+            try s.reserveMisses(keys[0..n_misses], got[0..n_misses], s.reqs_buf[0..n_misses], cur_gen);
+            const rd_bytes = s.dec_aio.readAll(s.fd, s.reqs_buf[0..n_misses]) catch |err| {
+                s.failMisses(got[0..n_misses]);
+                return err;
+            };
+            s.commitMisses(keys[0..n_misses], got[0..n_misses], cur_gen);
             s.dec_nvme_bytes += rd_bytes;
             s.dec_nvme_ns += monotonicNs() -| t0;
             s.dec_tp_valid[L] = false;
-        }
+        } else try s.promoteHottest(L, unique[0..n_unique], cur_gen);
 
         // Refresh DEVICEMAP s.L{L}.ex.tp_{g,u,d}[0..Et] directly via CPU stores (0 cuMemcpyHtoD, < 0.5 us!)
         if (!s.dec_tp_valid[L] and s.dec_tp_bound) {
             const Et: usize = s.num_experts;
-            const fallback = s.pool_a.devPtr(0);
+            const fallback = s.pools.fallbackDev();
             const tg = s.decTpHost(L, 0);
             const tu = s.decTpHost(L, 1);
             const td = s.decTpHost(L, 2);
             for (0..Et) |e| {
                 const key = L * s.num_experts + @as(u32, @intCast(e));
                 const ent = s.entries[key];
-                const sl = s.resident[key];
-                const base = if (sl != none) s.pool_a.devPtr(sl) else fallback;
+                const base = s.baseOf(key, fallback);
                 tg[e] = base + ent.w1_off;
                 tu[e] = base + ent.w3_off;
                 td[e] = base + ent.w2_off;
@@ -1319,24 +900,7 @@ pub const Slab = struct {
             s.dec_tp_valid[L] = true;
         }
 
-        s.dec_calls += 1;
-        if (s.dec_calls % 1600 == 0) s.saveFreq();
-        if (s.dec_calls % 800 == 0) {
-            const tot = s.dec_hits + s.dec_misses;
-            const hit_pct = if (tot > 0) 100.0 * @as(f64, @floatFromInt(s.dec_hits)) / @as(f64, @floatFromInt(tot)) else 0.0;
-            const avg_ms = if (s.dec_calls > 0) @as(f64, @floatFromInt(s.dec_nvme_ns)) / 1e6 / @as(f64, @floatFromInt(s.dec_calls)) else 0.0;
-            const gbps = if (s.dec_nvme_ns > 0) @as(f64, @floatFromInt(s.dec_nvme_bytes)) / @as(f64, @floatFromInt(s.dec_nvme_ns)) else 0.0;
-            log.info("expert_slab decode: calls={d} hit={d:.1}% ({d}/{d}) nvme={d:.2} GiB avg={d:.2}ms/layer ({d:.2} GB/s) overlaps={d}", .{
-                s.dec_calls,
-                hit_pct,
-                s.dec_hits,
-                tot,
-                @as(f64, @floatFromInt(s.dec_nvme_bytes)) / (1 << 30),
-                avg_ms,
-                gbps,
-                s.dec_split_overlaps,
-            });
-        }
+        s.finishDecodeStats();
     }
 
     /// Split Hit/Miss MoE GPU+NVMe Overlap for TF_DSV41_X3LD_EPI=1:
@@ -1344,6 +908,7 @@ pub const Slab = struct {
     /// on GPU via x3ld_epi.gateup + x3ld_epi.down while NVMe DMA runs in parallel, then reaps AIO and
     /// launches Pass 2 for cold experts into the SAME down ticket buffer (100% bit-exact reduction!).
     pub fn runDecodeEpiSplit(s: *Slab, r: *run.Runner, c: *const calls.Call) !void {
+        s.drainPrefetch();
         const pick_t = c.args[0].arg.t;
         const L: u32 = @intCast(c.args[4].arg.i);
         const n_rows: usize = @intCast(c.args[5].arg.i);
@@ -1387,6 +952,8 @@ pub const Slab = struct {
         const cw_dev = try r.tensorAddr(c.args[22].arg.t);
         const out_dev = try r.tensorAddr(out_t);
         const ticket_dev = try r.tensorAddr(c.args[24].arg.t);
+        var ticket_words: usize = 1; // i32 arrival counters (block_moe.zig `.epi`)
+        for (c.args[24].arg.t.shape) |n| ticket_words *= @intCast(n);
         const x_dev: u64 = if (c.args.len > 34) try r.tensorAddr(c.args[34].arg.t) else 0;
 
         const o = r.kernels.experts(r.stream);
@@ -1489,7 +1056,7 @@ pub const Slab = struct {
         s.gen += 1;
         const cur_gen = s.gen;
         if ((cur_gen & 2047) == 0) {
-            for (s.slots) |*m| m.freq >>= 1;
+            s.res.age();
         }
 
         // 1a. Record per-position routed picks for STBLarge accept_heat rejected-draft LFU rollback
@@ -1539,7 +1106,7 @@ pub const Slab = struct {
             for (s.pick_host[0..pick_count]) |raw_id| {
                 if (raw_id < 0) continue;
                 const id: u32 = @intCast(raw_id);
-                if (id < s.num_experts and s.resident[L * s.num_experts + id] == none) {
+                if (id < s.num_experts and s.res.resident[L * s.num_experts + id] == none) {
                     has_cold = true;
                     break;
                 }
@@ -1566,7 +1133,7 @@ pub const Slab = struct {
                         if (!(w > 0.0)) continue;
                         routed_sum += w;
                         routed_cnt += 1;
-                        if (s.resident[L * s.num_experts + id] == none and la_inflight_map[id] < 0) {
+                        if (s.res.resident[L * s.num_experts + id] == none and la_inflight_map[id] < 0) {
                             cold_q[n_cold_row] = q;
                             cold_w[n_cold_row] = w;
                             n_cold_row += 1;
@@ -1704,20 +1271,20 @@ pub const Slab = struct {
 
             const key = L * s.num_experts + id;
             if (s.global_freq[key] < std.math.maxInt(u16)) s.global_freq[key] += 1;
-            const sl = s.resident[key];
+            const sl = s.res.resident[key];
             if (sl != none) {
-                s.slots[sl].pin_gen = cur_gen;
+                s.res.meta(sl).pin_gen = cur_gen;
                 // Look-ahead hits entered Pool A at freq=1: confirm them to freq=3 and count la_used!
-                if (s.slots[sl].freq == 1 and s.la_layer == L) {
-                    s.slots[sl].freq = 3;
+                if (s.res.meta(sl).freq == 1 and s.la_layer == L) {
+                    s.res.meta(sl).freq = 3;
                     s.la_used += 1;
-                } else if (s.slots[sl].freq < 64) {
-                    s.slots[sl].freq += 1;
+                } else if (s.res.meta(sl).freq < 64) {
+                    s.res.meta(sl).freq += 1;
                 }
-                s.dec_hits += 1;
+                s.countHit(sl);
                 // Refresh DEVICEMAP tp_{g,u,d}[id] for this hit right now (< 10 ns)
                 const ent = s.entries[key];
-                const base = s.pool_a.devPtr(sl);
+                const base = s.pools.devPtr(sl);
                 tg[id] = base + ent.w1_off;
                 tu[id] = base + ent.w3_off;
                 td[id] = base + ent.w2_off;
@@ -1732,8 +1299,9 @@ pub const Slab = struct {
             }
         }
 
-        // Fast path A: 0 NVMe misses!
+        // Fast path A: 0 NVMe misses! (stream idle since the pick sync: one lazy Pool A -> Pool V promotion first)
         if (n_miss == 0) {
+            try s.promoteHottest(L, hits[0..n_hit], cur_gen);
             if (!any_pruned) {
                 // Zero split overhead: single launch using GPU's original uids/members/pick/cw
                 memBarrier();
@@ -1796,39 +1364,33 @@ pub const Slab = struct {
             return;
         }
 
-        // Allocate Pool A victims ONLY for misses NOT already being streamed by la_thread!
+        // Reserve Pool A victims ONLY for misses NOT already being streamed by la_thread (Pool A of each one's size
+        // class, never Pool V); they are published only once their reads succeed, else freed (errdefer below).
         s.pf_loaded_gm_layer = .{ none, none };
         const t0 = monotonicNs();
         var n_dec_reqs: usize = 0;
+        var dec_keys: [512]u32 = undefined;
+        var dec_got: [512]core.Admitted = undefined;
         for (misses[0..n_miss]) |e| {
             if (la_inflight_map[e] >= 0) continue; // already in-flight on la_thread into pre-allocated Pool A slot!
-            const key = L * s.num_experts + e;
-            const ent = s.entries[key];
-            const victim = s.pickVictim(cur_gen);
-            const old_key = s.slots[victim].key;
-            if (old_key != none) {
-                const old_L = old_key / s.num_experts;
-                s.resident[old_key] = none;
-                s.layer_resident[old_L] -= 1;
-                s.dec_tp_valid[old_L] = false;
-                const old_half: u1 = @intCast(old_L & 1);
-                if (s.pf[old_half].layer == old_L) s.pf[old_half].ready = false;
-            }
-            s.slots[victim] = .{ .key = key, .freq = 3, .pin_gen = cur_gen };
-            s.resident[key] = victim;
-            s.layer_resident[L] += 1;
-            s.reqs_buf[n_dec_reqs] = .{
-                .file_off = ent.file_off,
-                .io_bytes = ent.io_bytes,
-                .dst_host = s.pool_a.hostPtr(victim),
-            };
+            dec_keys[n_dec_reqs] = L * s.num_experts + e;
             n_dec_reqs += 1;
         }
+        try s.reserveMisses(dec_keys[0..n_dec_reqs], dec_got[0..n_dec_reqs], s.reqs_buf[0..n_dec_reqs], cur_gen);
+        var dec_pending: usize = n_dec_reqs; // reserved, not yet published
+        var aio_live = false;
+        var aio_st: AioCtx.AsyncState = undefined;
+        errdefer if (dec_pending > 0) {
+            if (aio_live) _ = s.dec_aio.finishAsync(&aio_st) catch 0; // reaped, or the context poisoned
+            s.failMisses(dec_got[0..dec_pending]);
+        };
 
         // Fast path B: 0 hits (all cold, rare) -> synchronous AIO + drain la_thread + single launch
         if (n_hit == 0) {
             if (n_dec_reqs > 0) {
                 const rd_bytes = try s.dec_aio.readAll(s.fd, s.reqs_buf[0..n_dec_reqs]);
+                s.commitMisses(dec_keys[0..n_dec_reqs], dec_got[0..n_dec_reqs], cur_gen);
+                dec_pending = 0;
                 s.dec_nvme_bytes += rd_bytes;
                 s.dec_nvme_ns += monotonicNs() -| t0;
             }
@@ -1836,19 +1398,20 @@ pub const Slab = struct {
                 s.drainLookahead();
                 for (misses[0..n_miss]) |e| {
                     if (la_inflight_map[e] >= 0) {
-                        const sl = s.resident[L * s.num_experts + e];
+                        const sl = s.res.resident[L * s.num_experts + e];
                         if (sl != none) {
-                            s.slots[sl].pin_gen = cur_gen;
-                            s.slots[sl].freq = 3;
+                            s.res.meta(sl).pin_gen = cur_gen;
+                            s.res.meta(sl).freq = 3;
                             s.la_used += 1;
                         }
                     }
                 }
             }
+            try s.requireResident(L, misses[0..n_miss]);
             for (misses[0..n_miss]) |e| {
                 const key = L * s.num_experts + e;
                 const ent = s.entries[key];
-                const base = s.pool_a.devPtr(s.resident[key]);
+                const base = s.pools.devPtr(s.res.resident[key]);
                 tg[e] = base + ent.w1_off;
                 tu[e] = base + ent.w3_off;
                 td[e] = base + ent.w2_off;
@@ -1862,7 +1425,10 @@ pub const Slab = struct {
 
         // OVERLAP FAST PATH (n_hit > 0 and n_miss > 0):
         // Step 1: Fire non-blocking O_DIRECT Linux AIO for unpredicted cold experts immediately (~10 us)!
-        var aio_st: AioCtx.AsyncState = if (n_dec_reqs > 0) try s.dec_aio.startAsync(s.fd, s.reqs_buf[0..n_dec_reqs]) else undefined;
+        if (n_dec_reqs > 0) {
+            aio_st = try s.dec_aio.startAsync(s.fd, s.reqs_buf[0..n_dec_reqs]);
+            aio_live = true;
+        }
 
         // Step 2: Build DEVICEMAP uids/ucount/members for Pass 1 (hits) and Pass 2 (misses) (~2 us)
         const tp_stride: usize = @as(usize, s.num_experts) + 1;
@@ -1923,6 +1489,14 @@ pub const Slab = struct {
         memBarrier();
 
         // Step 3: Immediately launch Pass 1 (Pool A hits + shared expert) on GPU while NVMe DMA runs in parallel!
+        // Pass 1 leaves the shared down ticket mid-count until Pass 2 arrives: an error in between zeroes both tickets
+        // after Pass 1 (stream order), so the next call's reduction starts from zero.
+        var ticket_dirty = true;
+        errdefer if (ticket_dirty) {
+            const a = r.d.api.cuMemsetD8Async(ticket_dev, 0, ticket_words * @sizeOf(i32), r.stream.handle);
+            const b = r.d.api.cuMemsetD8Async(s.ticket_gu_miss_dev, 0, split_ticket_bytes, r.stream.handle);
+            if (a != 0 or b != 0) log.err("expert_slab: could not reset the split-decode tickets after an error", .{});
+        };
         var g_hit_gu = g_gu_orig;
         g_hit_gu.uids = s.split_dev + off_u_hit * @sizeOf(i32);
         g_hit_gu.ucount = s.split_dev + off_c_hit * @sizeOf(i32);
@@ -1942,7 +1516,11 @@ pub const Slab = struct {
 
         // Step 4: Reap cold-expert NVMe DMA completions on CPU (overlapped with Pass 1 executing on GPU!)
         if (n_dec_reqs > 0) {
-            const rd_bytes = try s.dec_aio.finishAsync(&aio_st);
+            const done = s.dec_aio.finishAsync(&aio_st);
+            aio_live = false; // reaped either way
+            const rd_bytes = try done;
+            s.commitMisses(dec_keys[0..n_dec_reqs], dec_got[0..n_dec_reqs], cur_gen);
+            dec_pending = 0;
             s.dec_nvme_bytes += rd_bytes;
             s.dec_nvme_ns += monotonicNs() -| t0;
         }
@@ -1950,21 +1528,22 @@ pub const Slab = struct {
             s.drainLookahead();
             for (misses[0..n_miss]) |e| {
                 if (la_inflight_map[e] >= 0) {
-                    const sl = s.resident[L * s.num_experts + e];
+                    const sl = s.res.resident[L * s.num_experts + e];
                     if (sl != none) {
-                        s.slots[sl].pin_gen = cur_gen;
-                        s.slots[sl].freq = 3;
+                        s.res.meta(sl).pin_gen = cur_gen;
+                        s.res.meta(sl).freq = 3;
                         s.la_used += 1;
                     }
                 }
             }
         }
+        try s.requireResident(L, misses[0..n_miss]);
 
         // Update DEVICEMAP tp_{g,u,d}[e] ONLY for misses (strictly disjoint from Pass 1's hits -> zero data race!)
         for (misses[0..n_miss]) |e| {
             const key = L * s.num_experts + e;
             const ent = s.entries[key];
-            const base = s.pool_a.devPtr(s.resident[key]);
+            const base = s.pools.devPtr(s.res.resident[key]);
             tg[e] = base + ent.w1_off;
             tu[e] = base + ent.w3_off;
             td[e] = base + ent.w2_off;
@@ -1990,6 +1569,7 @@ pub const Slab = struct {
 
         try o.x3ldEpi(g_miss_gu, .gu, 1, epi_gu_miss);
         try o.x3ldEpi(g_miss_dn, down_kind, 1, epi_dn_use);
+        ticket_dirty = false;
         _ = r.d.api.cuStreamQuery(r.stream.handle);
 
         s.dec_split_overlaps += 1;
@@ -2011,11 +1591,15 @@ pub const Slab = struct {
             const n = s.la_n;
             _ = std.c.pthread_mutex_unlock(&s.la_mu);
 
+            var failed = false;
             if (n > 0) {
-                _ = s.la_aio.readAll(s.fd, s.la_reqs[0..n]) catch {};
+                _ = s.la_aio.readAll(s.fd, s.la_reqs[0..n]) catch {
+                    failed = true;
+                };
             }
 
             _ = std.c.pthread_mutex_lock(&s.la_mu);
+            s.la_failed = failed;
             s.la_busy = false;
             s.la_done.store(true, .release);
             _ = std.c.pthread_cond_broadcast(&s.la_done_cv);
@@ -2033,6 +1617,8 @@ pub const Slab = struct {
         s.commitLookahead(s.gen);
     }
 
+    /// Publishes the finished look-ahead reads (freq=1), or on a failed read frees their reserved slots: unread
+    /// bytes are never published (those experts stay misses).
     fn commitLookahead(s: *Slab, cur_gen: u64) void {
         if (!s.la_active) return;
         const L = s.la_layer;
@@ -2040,14 +1626,20 @@ pub const Slab = struct {
             const e = s.la_experts[i];
             const victim = s.la_victims[i];
             const key = L * s.num_experts + e;
-            // Already evicted old_key when victim was reserved; now publish into s.resident[] at freq=1!
-            s.slots[victim] = .{ .key = key, .freq = 1, .pin_gen = cur_gen };
-            s.resident[key] = victim;
-            s.layer_resident[L] += 1;
+            // old_key was evicted when the victim was reserved
+            if (s.la_failed) s.res.failRead(victim, s.la_aio.isPoisoned()) else s.res.commit(key, victim, 1, cur_gen);
             s.dec_tp_valid[L] = false;
         }
+        if (s.la_failed) log.warn("expert_slab: a look-ahead read for layer {d} failed; its experts stay cold", .{L});
+        s.la_failed = false;
         s.la_active = false;
         s.la_n = 0;
+    }
+
+    /// After the look-ahead drained: every miss of layer `L` this call resident (a failed look-ahead read leaves
+    /// one cold, and its unread slot is never launched).
+    fn requireResident(s: *const Slab, L: u32, es: []const u32) !void {
+        for (es) |e| if (s.res.resident[L * s.num_experts + e] == none) return error.ExpertReadFailed;
     }
 
     fn cacheRouterWeights(s: *Slab, r: *const run.Runner) void {
@@ -2063,7 +1655,7 @@ pub const Slab = struct {
     }
 
     fn startLookaheadRouter(s: *Slab, r: *run.Runner, next_L: u32, x_dev: u64, n_rows: usize, D: usize, n_slots: usize) bool {
-        if (s.la_active or next_L >= s.num_layers) return false;
+        if (s.la_active or next_L >= s.num_layers or s.la_aio.isPoisoned()) return false; // poisoned: no more reads
         s.cacheRouterWeights(r);
         const w_dev = s.la_gate_dev[next_L];
         const b_dev = s.la_bias_dev[next_L];
@@ -2129,7 +1721,7 @@ pub const Slab = struct {
                 if (raw < 0) continue;
                 const id: u32 = @intCast(raw);
                 if (id >= s.num_experts) continue;
-                if (s.resident[next_L * s.num_experts + id] != none) continue;
+                if (s.res.resident[next_L * s.num_experts + id] != none) continue;
                 const rel = s.la_wts_host[base_i + q] / row_sum;
                 // Don't waste NVMe bandwidth prefetching tiny tail experts that cold-expert pruning will skip anyway
                 if (s.cold_prune_max > 0.0 and rel <= s.cold_prune_max) continue;
@@ -2159,25 +1751,18 @@ pub const Slab = struct {
             const e = cold_ids[best_i];
             cold_scores[e] = -1.0;
 
-            const victim = s.pickVictim(cur_gen);
-            const old_key = s.slots[victim].key;
-            if (old_key != none) {
-                const old_L = old_key / s.num_experts;
-                s.resident[old_key] = none;
-                s.layer_resident[old_L] -= 1;
-                s.dec_tp_valid[old_L] = false;
-                const old_half: u1 = @intCast(old_L & 1);
-                if (s.pf[old_half].layer == old_L) s.pf[old_half].ready = false;
-            }
-            // Reserve victim (pin_gen = cur_gen so nothing evicts it while la_thread fills it; key = none until commit)
-            s.slots[victim] = .{ .key = none, .freq = 1, .pin_gen = cur_gen };
-            const ent = s.entries[next_L * s.num_experts + e];
+            // Reserve a Pool A slot of e's size class (pin_gen = cur_gen so nothing evicts it while la_thread fills
+            // it; key = none until commit)
+            const key = next_L * s.num_experts + e;
+            const got = s.res.reserve(key, cur_gen, false) orelse break; // speculative: never below any floor
+            s.evicted(got.old_key);
+            const ent = s.entries[key];
             s.la_experts[chosen_n] = e;
-            s.la_victims[chosen_n] = victim;
+            s.la_victims[chosen_n] = got.loc;
             s.la_reqs[chosen_n] = .{
                 .file_off = ent.file_off,
                 .io_bytes = ent.io_bytes,
-                .dst_host = s.pool_a.hostPtr(victim),
+                .dst_host = s.pools.hostPtr(got.loc),
             };
             chosen_n += 1;
         }
@@ -2233,9 +1818,9 @@ pub const Slab = struct {
 
                     const key = L * s.num_experts + id;
                     if (s.global_freq[key] > 0) s.global_freq[key] -= 1;
-                    const sl = s.resident[key];
-                    if (sl != none and s.slots[sl].freq > 2) {
-                        s.slots[sl].freq -= 1;
+                    const sl = s.res.resident[key];
+                    if (sl != none and s.res.meta(sl).freq > 2) {
+                        s.res.meta(sl).freq -= 1;
                         s.dec_heat_rollbacks += 1;
                     }
                 }
@@ -2252,11 +1837,15 @@ pub const Slab = struct {
             const avg_ms = if (s.dec_calls > 0) @as(f64, @floatFromInt(s.dec_nvme_ns)) / 1e6 / @as(f64, @floatFromInt(s.dec_calls)) else 0.0;
             const gbps = if (s.dec_nvme_ns > 0) @as(f64, @floatFromInt(s.dec_nvme_bytes)) / @as(f64, @floatFromInt(s.dec_nvme_ns)) else 0.0;
             const la_pct = if (s.la_issued > 0) 100.0 * @as(f64, @floatFromInt(s.la_used)) / @as(f64, @floatFromInt(s.la_issued)) else 0.0;
-            log.info("expert_slab decode: calls={d} hit={d:.1}% ({d}/{d}) nvme={d:.2} GiB avg={d:.2}ms/layer ({d:.2} GB/s) overlaps={d} pruned={d} la={d}/{d} ({d:.0}%) heat_rb={d}", .{
+            log.info("expert_slab decode: calls={d} hit={d:.1}% ({d}/{d}: vram {d}, ram {d}, nvme miss {d}) promotions={d} nvme={d:.2} GiB avg={d:.2}ms/layer ({d:.2} GB/s) overlaps={d} pruned={d} la={d}/{d} ({d:.0}%) heat_rb={d}", .{
                 s.dec_calls,
                 hit_pct,
                 s.dec_hits,
                 tot,
+                s.dec_vram_hits,
+                s.dec_hits - s.dec_vram_hits,
+                s.dec_misses,
+                s.dec_promotions,
                 @as(f64, @floatFromInt(s.dec_nvme_bytes)) / (1 << 30),
                 avg_ms,
                 gbps,
@@ -2273,9 +1862,7 @@ pub const Slab = struct {
     // ---- Prefill double-buffered streaming ring (Pool B) ----
 
     fn prefetchWorker(s: *Slab) void {
-        var reqs = s.gpa.alloc(AioCtx.ReadReq, s.num_experts) catch return;
-        defer s.gpa.free(reqs);
-
+        const reqs = s.pf_reqs;
         while (true) {
             _ = std.c.pthread_mutex_lock(&s.pf_mu);
             while (!s.pf_stop and s.pf_req_layer == none) {
@@ -2293,28 +1880,27 @@ pub const Slab = struct {
             _ = std.c.pthread_mutex_unlock(&s.pf_mu);
 
             const t0 = std.Io.Clock.awake.now(s.io).toNanoseconds();
-            @memset(s.pf[half].cold_slot, none);
+            @memset(s.pf[half].cold_off, core.none64);
+            s.pool_b[half].reset();
             var n_reqs: usize = 0;
-            var next_slot: u32 = 0;
             var failed = false;
 
             for (0..s.num_experts) |e_us| {
                 const e: u32 = @intCast(e_us);
                 const key = L * s.num_experts + e;
-                if (s.resident[key] != none) continue; // already in Pool A!
-                if (next_slot >= s.pool_b_half_slots) {
+                if (s.res.resident[key] != none) continue; // already in Pool V / Pool A!
+                const ent = s.entries[key];
+                const off = s.pool_b[half].bump(ent.io_bytes) orelse {
                     failed = true;
                     break;
-                }
-                const ent = s.entries[key];
-                s.pf[half].cold_slot[e] = next_slot;
+                };
+                s.pf[half].cold_off[e] = off;
                 reqs[n_reqs] = .{
                     .file_off = ent.file_off,
                     .io_bytes = ent.io_bytes,
-                    .dst_host = s.pool_b[half].hostPtr(next_slot),
+                    .dst_host = s.pool_b[half].hostPtr(off),
                 };
                 n_reqs += 1;
-                next_slot += 1;
             }
 
             var rd_bytes: u64 = 0;
@@ -2339,6 +1925,12 @@ pub const Slab = struct {
         }
     }
 
+    /// A context that reads into Pool B (sparse prefill: dec_aio; dense prefetch: pf_aio) was poisoned: its reads
+    /// may still land there, so no prefill may stage or use Pool B again.
+    fn poolBPoisoned(s: *const Slab) bool {
+        return s.dec_aio.isPoisoned() or s.pf_aio.isPoisoned();
+    }
+
     fn kickPrefetch(s: *Slab, L: u32, half: u1) !void {
         // Wait for any previous prefetch to finish before mutating Pool B[half]
         _ = std.c.pthread_mutex_lock(&s.pf_mu);
@@ -2346,6 +1938,7 @@ pub const Slab = struct {
             _ = std.c.pthread_cond_wait(&s.pf_done_cv, &s.pf_mu);
         }
         _ = std.c.pthread_mutex_unlock(&s.pf_mu);
+        if (s.poolBPoisoned()) return error.AioContextPoisoned; // the prefetch just waited on may have poisoned pf_aio
 
         // Synchronize previous GPU read of Pool B[half] on the MAIN thread (valid CUDA context)
         if (s.pf[half].ev_recorded) {
@@ -2370,8 +1963,18 @@ pub const Slab = struct {
     pub fn ensurePrefillLayer(s: *Slab, r: *run.Runner, L: u32, next_L: ?u32, pf_pick_dev: u64, pf_pick_count: usize, pf_rows: usize) !void {
         s.drainLookahead();
         if (L >= s.num_layers) return;
+        if (s.poolBPoisoned()) return error.AioContextPoisoned;
         const half: u1 = @intCast(L & 1);
         const Et: usize = s.num_experts;
+
+        // Fence: a half staged for an earlier layer had all of that layer's routed kernels enqueued on r.stream
+        // before this layer's gm_ticket, whichever op consumed them (moe_sum, or combine_add when it records no
+        // event), so an event here covers their reads before the half is refilled (kickPrefetch waits on it).
+        for (&s.pf) |*h| if (h.staged and h.layer != L) {
+            try h.ev_gpu_done.?.record(r.stream);
+            h.ev_recorded = true;
+            h.staged = false;
+        };
 
         // Layer-major fast reuse: Pool B[half] and s.L{L}.gm.{tg,tu,td} already hold layer L for segments 1..M-1!
         if (s.pf_force_dense and s.pf_loaded_gm_layer[half] == L and s.pf[half].layer == L and s.pf[half].ready and !s.pf[half].failed) {
@@ -2385,6 +1988,10 @@ pub const Slab = struct {
             // Ensure any previous background prefetcher using Pool B has finished and GPU finished reading Pool B[half]
             _ = std.c.pthread_mutex_lock(&s.pf_mu);
             while (s.pf_busy or s.pf_req_layer != none) _ = std.c.pthread_cond_wait(&s.pf_done_cv, &s.pf_mu);
+            if (s.poolBPoisoned()) { // the prefetch just waited on may have poisoned pf_aio
+                _ = std.c.pthread_mutex_unlock(&s.pf_mu);
+                return error.AioContextPoisoned;
+            }
             s.pf[half].ready = false;
             s.pf[half].layer = none;
             s.pf_loaded_gm_layer[half] = none;
@@ -2395,9 +2002,9 @@ pub const Slab = struct {
             s.pf[half].ev_recorded = false; // stream is now synchronized, GPU is 100% done with Pool B[half]
 
             @memset(s.seen_bits, 0);
-            @memset(s.pf[half].cold_slot, none);
+            @memset(s.pf[half].cold_off, core.none64);
+            s.pool_b[half].reset();
             var n_reqs: usize = 0;
-            var next_slot: u32 = 0;
             var overflow = false;
 
             for (s.pf_pick_host[0..pf_pick_count]) |raw_id| {
@@ -2411,23 +2018,22 @@ pub const Slab = struct {
 
                 const key = L * s.num_experts + e;
                 if (s.global_freq[key] < std.math.maxInt(u16)) s.global_freq[key] += 1;
-                if (s.resident[key] != none) {
+                if (s.res.resident[key] != none) {
                     s.pf_hits += 1;
                 } else {
                     s.pf_misses += 1;
-                    if (next_slot >= s.pool_b_half_slots) {
+                    const ent = s.entries[key];
+                    const off = s.pool_b[half].bump(ent.io_bytes) orelse {
                         overflow = true;
                         break;
-                    }
-                    const ent = s.entries[key];
-                    s.pf[half].cold_slot[e] = next_slot;
+                    };
+                    s.pf[half].cold_off[e] = off;
                     s.reqs_buf[n_reqs] = .{
                         .file_off = ent.file_off,
                         .io_bytes = ent.io_bytes,
-                        .dst_host = s.pool_b[half].hostPtr(next_slot),
+                        .dst_host = s.pool_b[half].hostPtr(off),
                     };
                     n_reqs += 1;
-                    next_slot += 1;
                 }
             }
             if (overflow) return error.PrefillSlabOverflow;
@@ -2442,16 +2048,15 @@ pub const Slab = struct {
             }
             s.pf_wait_ns += @intCast(@max(0, std.Io.Clock.awake.now(s.io).toNanoseconds() - t0));
 
-            const fallback = s.pool_a.devPtr(0);
+            const fallback = s.pools.fallbackDev();
             const tg = s.tp_shadow[0..Et];
             const tu = s.tp_shadow[Et .. 2 * Et];
             const td = s.tp_shadow[2 * Et .. 3 * Et];
             for (0..Et) |e| {
                 const key = L * s.num_experts + @as(u32, @intCast(e));
                 const ent = s.entries[key];
-                const res_sl = s.resident[key];
-                const cold_sl = s.pf[half].cold_slot[e];
-                const base = if (res_sl != none) s.pool_a.devPtr(res_sl) else if (cold_sl != none) s.pool_b[half].devPtr(cold_sl) else fallback;
+                const cold = s.pf[half].cold_off[e];
+                const base = if (s.res.resident[key] != none) s.pools.devPtr(s.res.resident[key]) else if (cold != core.none64) s.pool_b[half].devPtr(cold) else fallback;
                 tg[e] = base + ent.w1_off;
                 tu[e] = base + ent.w3_off;
                 td[e] = base + ent.w2_off;
@@ -2464,6 +2069,7 @@ pub const Slab = struct {
                 try r.d.check(r.d.api.cuMemcpyHtoDAsync_v2(dst, tu.ptr, bytes, r.stream.handle), "slab.gm_tu");
             if (r.addressOf(try std.fmt.bufPrint(&nb, "s.L{d}.gm.td", .{L}))) |dst|
                 try r.d.check(r.d.api.cuMemcpyHtoDAsync_v2(dst, td.ptr, bytes, r.stream.handle), "slab.gm_td");
+            s.pf[half].staged = true;
 
             s.pf_layers += 1;
             if (s.pf_layers % s.num_layers == 0) {
@@ -2502,6 +2108,7 @@ pub const Slab = struct {
         }
         const ok = (s.pf[half].layer == L) and s.pf[half].ready and !s.pf[half].failed;
         _ = std.c.pthread_mutex_unlock(&s.pf_mu);
+        if (s.poolBPoisoned()) return error.AioContextPoisoned;
         if (!ok) return error.PrefillSlabReadFailed;
         s.pf_wait_ns += @intCast(@max(0, std.Io.Clock.awake.now(s.io).toNanoseconds() - t0));
 
@@ -2512,13 +2119,13 @@ pub const Slab = struct {
         for (0..Et) |e| {
             const key = L * s.num_experts + @as(u32, @intCast(e));
             const ent = s.entries[key];
-            const res_sl = s.resident[key];
+            const res_sl = s.res.resident[key];
             const base = if (res_sl != none) blk: {
                 s.pf_hits += 1;
-                break :blk s.pool_a.devPtr(res_sl);
+                break :blk s.pools.devPtr(res_sl);
             } else blk: {
                 s.pf_misses += 1;
-                break :blk s.pool_b[half].devPtr(s.pf[half].cold_slot[e]);
+                break :blk s.pool_b[half].devPtr(s.pf[half].cold_off[e]);
             };
             tg[e] = base + ent.w1_off;
             tu[e] = base + ent.w3_off;
@@ -2533,10 +2140,12 @@ pub const Slab = struct {
         if (r.addressOf(try std.fmt.bufPrint(&nb, "s.L{d}.gm.td", .{L}))) |dst|
             try r.d.check(r.d.api.cuMemcpyHtoDAsync_v2(dst, td.ptr, bytes, r.stream.handle), "slab.gm_td");
         s.pf_loaded_gm_layer[half] = L;
+        s.pf[half].staged = true;
 
-        // Immediately kick background prefetch for next_L into the OTHER Pool B half while GPU runs layer L!
+        // Immediately kick background prefetch for next_L into the OTHER Pool B half while GPU runs layer L (only if
+        // it is the other half: a same-parity next_L, e.g. an explicit layer permutation, would overwrite L's half)
         if (next_L) |nl| {
-            if (nl < s.num_layers) {
+            if (nl < s.num_layers and (nl & 1) != (L & 1)) {
                 try s.kickPrefetch(nl, @intCast(nl & 1));
             }
         }
@@ -2555,13 +2164,15 @@ pub const Slab = struct {
         }
     }
 
-    /// Record completion event for layer `L`'s MoE so Pool B[L&1] is safely reusable by layer L+2.
+    /// Record completion event for layer `L`'s MoE so Pool B[L&1] is safely reusable by layer L+2 (the earliest
+    /// point, on the moe_sum path; every other path is covered by ensurePrefillLayer's fence).
     pub fn markPrefillLayerDone(s: *Slab, r: *run.Runner, L: u32) !void {
         if (L >= s.num_layers) return;
         const half: u1 = @intCast(L & 1);
         if (s.pf[half].ev_gpu_done) |ev| {
             try ev.record(r.stream);
             s.pf[half].ev_recorded = true;
+            s.pf[half].staged = false;
         }
     }
 };
