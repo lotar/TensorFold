@@ -3,6 +3,14 @@ pub fn rules(comptime Rule: type) @TypeOf(Rules(Rule).all) {
     return Rules(Rule).all;
 }
 
+pub fn programCases(comptime Case: type) []const Case {
+    return &.{
+        .{ .name = "TF_DSV41_PROGRAMS_MAX", .raw = "0", .n = 0 },
+        .{ .name = "TF_DSV41_PROGRAMS_MAX", .raw = "128", .n = 128 },
+        .{ .name = "TF_DSV41_PROGRAMS_MAX", .raw = "4294967295", .n = 4294967295 },
+    };
+}
+
 fn Rules(comptime Rule: type) type {
     return struct {
         const all = [_]Rule{
@@ -35,6 +43,10 @@ fn Rules(comptime Rule: type) type {
             .{ .name = "TF_DSV41_ENGRAM_GATE_TIMEOUT_S", .scope = .dsv41, .kind = .real, .max = 9223372036, .trim = " \t", .forms = "a finite number from 0 to 9223372036 (default 30)" },
             .{ .name = "TF_DSV41_ENGRAM_WAIT_S", .scope = .dsv41, .kind = .real, .max = 18446744073, .trim = " \t", .forms = "a finite number from 0 to 18446744073 (default 300)" },
             .{ .name = "TF_DSV41_GRAPHS_MAX", .scope = .dsv41, .kind = .u32, .max = 2147483647, .blank_default = false, .forms = "a whole graph-cache maximum from 0 to 2147483647 (unset: 48)" },
+            .{ .name = "TF_DSV41_PROGRAMS_MAX", .scope = .dsv41, .kind = .u32, .blank_default = false, .forms = "a whole program-cache maximum from 0 to 4294967295 (unset: larger of 128 and twice TF_DSV41_GRAPHS_MAX; 0: unlimited)" },
+            .{ .name = "TF_DSV41_STREAM_BUDGET_MIB", .scope = .dsv41, .kind = .u32, .min = 1, .max = 2048, .blank_default = false, .forms = "a whole stream top-k scratch budget in MiB from 1 to 2048 (unset: 256)" },
+            .{ .name = "TF_DSV41_PAGED_ROPE", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (1 backs RoPE tables with sparse VMM chunks paged from rope.bin)" },
+            .{ .name = "TF_DSV41_PAGED_ROPE_MIB", .scope = .dsv41, .kind = .u32, .min = 16, .max = 512, .blank_default = false, .forms = "a whole paged RoPE physical pool size in MiB from 16 to 512 (unset: 64)" },
             .{ .name = "TF_DSV41_GRAPH_BUCKET", .scope = .dsv41, .kind = .u32, .min = 1, .trim = " \t\r\n", .forms = "a whole count 1..4294967295 (default 2048)" },
             .{ .name = "TF_DSV41_GRAPH_BUCKET_GROW", .scope = .dsv41, .kind = .positive_real, .min = 1, .max = 16, .blank_default = false, .forms = "a finite graph bucket growth factor from 1 to 16 (unset: 1.25)" },
             .{ .name = "TF_DSV41_GRAPH_ROWS_MAX", .scope = .dsv41, .kind = .u64, .trim = " \t\r\n", .forms = "a whole count 0..18446744073709551615 (default 64)" },
@@ -75,6 +87,7 @@ fn Rules(comptime Rule: type) type {
             .{ .name = "TF_DSV41_PF_OVERLAP_SITE", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
             .{ .name = "TF_DSV41_PF_TBO", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
             .{ .name = "TF_DSV41_INDEX_BOUND", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+            .{ .name = "TF_DSV41_SHORT_IDX_SKIP", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
             .{ .name = "TF_DSV41_X3LD_EPI", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
             .{ .name = "TF_DSV41_PF_DENSE", .scope = .dsv41, .kind = .word, .words = &.{ "off", "0", "no", "false", "fused" }, .word_values = &.{ 0, 0, 0, 0, 1 }, .fold = true, .trim = " ", .forms = "off or 0 or no or false or fused" },
             .{ .name = "TF_DSV41_GM_V2", .scope = .dsv41, .kind = .word, .words = &.{ "0", "1", "split" }, .fold = false, .trim = " \t", .forms = "0 or 1 or split" },
@@ -136,6 +149,48 @@ fn Rules(comptime Rule: type) type {
             .{ .name = "TF_DSV41_PREFILL_CHUNK", .scope = .dsv41, .kind = .u32, .min = 32, .max = 4096, .step = 16, .trim = " ", .forms = "a whole count 32..4096, a multiple of 16 (default automatic)" },
             .{ .name = "TF_DSV41_CALIB_BUDGET_MS", .scope = .dsv41, .kind = .u32, .trim = " \t\r\n", .max = 600000, .forms = "whole milliseconds from 0 to 600000 (0: no limit)" },
             .{ .name = "TF_DSV41_RELEASE_PREVIEW", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+                        .{ .name = "TF_DSV41_IDX_IOTA", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+            .{ .name = "TF_DSV41_ROT_FOLD", .scope = .dsv41, .kind = .u64, .trim = " ", .max = 3, .forms = "0..3" },
+            .{ .name = "TF_DSV41_PF_SCRATCH_ALIAS", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+            .{ .name = "TF_DSV41_NO_COPIES", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+            .{ .name = "TF_DSV41_DEPTH_OVERHEAD_MS", .scope = .dsv41, .kind = .real, .trim = " ", .forms = "a finite ms amount from 0 to 100" },
+            .{ .name = "TF_DSV41_SESSION_LCP_RESUME", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+            .{ .name = "TF_DSV41_SESSION_LCP_EVERY", .scope = .dsv41, .kind = .u64, .trim = " ", .min = 16, .forms = "a whole token count, a multiple of 16 (default 32768)" },
+            .{ .name = "TF_DSV41_PF_WS_RETAIN_FLOOR_GIB", .scope = .dsv41, .kind = .real, .trim = " ", .forms = "a finite GiB amount of at least 0" },
+            .{ .name = "TF_DSV41_VISION_MAX_IMAGES", .scope = .dsv41, .kind = .positive, .trim = " \t\r\n", .forms = "a whole image count >= 1 (default 8)" },
+            .{ .name = "TF_DSV41_VISION_CACHE_MB", .scope = .dsv41, .kind = .u64, .trim = " ", .forms = "a whole MiB count (default 64)" },
+            .{ .name = "TF_DSV41_PF_LM_BATCH", .scope = .dsv41, .kind = .u32, .min = 1, .max = 16, .trim = " ", .forms = "1..16 (1 = off, default 8 with NVMe slab)" },
+            .{ .name = "TF_DSV41_PF_DENSE_FP8", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+            .{ .name = "TF_DSV41_ENGRAM_KEEPALIVE_MS", .scope = .dsv41, .kind = .u32, .max = 5000, .forms = "active-inference NVMe APST keepalive interval in ms (default 25; 0 disables)" },
+            .{ .name = "TF_DSV41_COPY_FIRST", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+            .{ .name = "TF_DSV41_PREDICTION", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+            .{ .name = "TF_DSV41_PREDICTION_MAX", .scope = .dsv41, .kind = .u32, .max = 262144, .forms = "0..262144" },
+            .{ .name = "TF_DSV41_DENSE_GB10", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+            .{ .name = "TF_DSV41_DENSE_GB10_MTP", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+            .{ .name = "TF_DSV41_DENSE_PDL", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+            .{ .name = "TF_DSV41_ATTN_SPLIT_P2", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+            .{ .name = "TF_DSV41_ATTN_PO_DISCARD", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+            .{ .name = "TF_DSV41_ATTN_SWA_DIRECT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+            .{ .name = "TF_DSV41_MHC_PROJ_DEFER", .scope = .dsv41, .kind = .u32, .only = &.{ 0, 1, 2, 3, 4, 5, 11, 12, 13, 14, 15 }, .forms = "0 (off), 1..5 (all), or 11..15 (backbone-only)" },
+            .{ .name = "TF_DSV41_MHC_PROJ_SPIN", .scope = .dsv41, .kind = .u32, .max = 100000, .forms = "0..100000" },
+            .{ .name = "TF_DSV41_MHC_PROJ_MIN_ROWS", .scope = .dsv41, .kind = .u32, .max = 64, .forms = "0..64" },
+            .{ .name = "TF_DSV41_DRAFT_CHAIN_CUDA", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+            .{ .name = "TF_DSV41_MARGIN_CAL", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+            .{ .name = "TF_DSV41_EMC", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+            .{ .name = "TF_DSV41_MARKOV_RESCUE", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+            .{ .name = "TF_DSV41_NUC_COMPACT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+            .{ .name = "TF_DSV41_SLAB_PRUNE_MAX", .scope = .dsv41, .kind = .real, .forms = "0.0..0.35 (max relative routed share of a cold NVMe expert to prune; 0 = off)" },
+            .{ .name = "TF_DSV41_SLAB_PRUNE_COV", .scope = .dsv41, .kind = .real, .forms = "0.50..1.00 (min retained routed weight fraction per token after cold pruning; default 0.85)" },
+            .{ .name = "TF_DSV41_SLAB_LOOKAHEAD", .scope = .dsv41, .kind = .u32, .max = 8, .forms = "0..8 (cross-layer L->L+1 look-ahead router prefetch count; default 3)" },
+            .{ .name = "TF_DSV41_ACCEPT_HEAT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (roll back LFU heat for rejected draft rows; default 1)" },
+            .{ .name = "TF_DSV41_NON_BOS_GUARD", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (mask 22 1214 BOS-spine experts on pos>0; pos==0 untouched)" },
+            .{ .name = "TF_DSV41_GM_V3_FIXED", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+            .{ .name = "TF_DSV41_L20_ID_CAND", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+            .{ .name = "TF_DSV41_X3LD_GRIDZ", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+            .{ .name = "TF_DSV41_RG_NARROW4", .scope = .dsv41, .kind = .u32, .max = 31, .forms = "0..31" },
+            .{ .name = "TF_DSV41_GM_FP8", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+.{ .name = "TF_DSV41_EXPERT_CACHE_GIB", .scope = .dsv41, .kind = .real, .trim = " \t\r\n", .forms = "a positive GiB budget for the NVMe expert slab cache" },
+            .{ .name = "TF_DSV41_EXPERT_PACK", .scope = .dsv41, .kind = .path, .trim = " \t\r\n", .forms = "a directory path for experts.nvme and experts.idx" },
         };
     };
 }

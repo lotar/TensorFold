@@ -2,7 +2,7 @@
 
 // Row-bounded decode top-k (TF_DSV41_INDEX_BOUND): topk_kernel with each row cut at its visible end, same selection.
 
-// Bound B: mode 0 min(nk, max(nvis, k)), mode 2 min(nk, cdiv(nvis, bs)), mode 3 nk; past-B entries rank below all kept.
+// Bound B: mode 0 min(nk, max(nvis, k)), mode 2 min(nk, cdiv(nvis, bs)), mode 3 nk, mode 4 min(nk, cdiv(nvis, bs)*bs).
 
 // Every barrier and cluster sync is kept (a CTA with no entries still takes part); other lines are topk_kernel's.
 
@@ -27,6 +27,7 @@ __global__ void __launch_bounds__(NT, 1) topk_b_kernel(Args a) {
     // the row's bound (above): entries [B, nk) are never read
     const int B = J.mode == 0 ? min(J.nk, max(nvis, J.k))
                 : J.mode == 2 ? min(J.nk, max(0, (nvis + a.bs - 1) / a.bs))
+                : J.mode == 4 ? min(J.nk, max(0, (nvis + a.bs - 1) / a.bs) * a.bs)
                               : J.nk;
     const int SL = NT * J.ept, lo = rank * SL, n = max(0, min(SL, B - lo));
     const int nr = (n + NT - 1) / NT * NT;                       // the warp-collective loops' end (<= SL)
@@ -48,6 +49,8 @@ __global__ void __launch_bounds__(NT, 1) topk_b_kernel(Args a) {
                 if (e * a.bs < nvis) u = image(m);
             } else if (J.mode == 3) {
                 if (crow[e / a.bs] >= 0) u = image(srow[e]);
+            } else if (J.mode == 4) {
+                u = image(e < nvis ? srow[e] : -INFINITY);
             } else {
                 u = image(srow[e]);
             }

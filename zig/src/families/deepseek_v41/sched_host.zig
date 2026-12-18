@@ -4,6 +4,7 @@ const std = @import("std");
 const api = @import("engine_api");
 const kv = @import("kv");
 const target = @import("target.zig");
+const graphs = @import("graphs.zig");
 const sg = @import("sessions_gpu.zig");
 
 const sched = kv.sched;
@@ -52,6 +53,8 @@ pub const SchedHost = struct {
         s.rows = @intCast(@import("forward_prefill.zig").segmentRows(gt.f));
         // TF_DSV41_PF_TBO: a round's piece holds a pair of segments (forward_prefill.prompt runs them on two streams)
         if (gt.f.opts.pf_tbo) s.rows *= 2;
+        const lm = @import("forward_prefill_lm.zig").batchSize(gt.f);
+        if (lm > 1) s.rows *= lm;
         s.sessions = gt.sessions != null;
         if (try flag("TF_DSV41_PIECES_FLOOR")) try s.withFloorFromEnv();
         return s;
@@ -91,10 +94,17 @@ pub const SchedHost = struct {
         h.cur = ask;
         const store: ?sched.Store = if (h.gt.sessions != null) .{ .ctx = h, .vtable = &.{ .look = lookFn, .pool = poolFn } } else null;
         const before = h.p.counts;
-        const v = h.p.admit(&h.round, .{ .key = ask.key, .n = ask.prompt.len, .max_new = ask.max_tokens, .submitted = ask.submitted_s }, store, h.now(), h.memory()) catch |e| {
+        var v = h.p.admit(&h.round, .{ .key = ask.key, .n = ask.prompt.len, .max_new = ask.max_tokens, .submitted = ask.submitted_s }, store, h.now(), h.memory()) catch |e| {
             words.* = @errorName(e);
             return .refuse;
         };
+        if (h.p.counts.mem_waits > before.mem_waits and graphs.evictLowMemory()) {
+            h.p.counts = before;
+            v = h.p.admit(&h.round, .{ .key = ask.key, .n = ask.prompt.len, .max_new = ask.max_tokens, .submitted = ask.submitted_s }, store, h.now(), h.memory()) catch |e| {
+                words.* = @errorName(e);
+                return .refuse;
+            };
+        }
         h.logWait(ask, v, before);
         switch (v) {
             .admit => |a| {

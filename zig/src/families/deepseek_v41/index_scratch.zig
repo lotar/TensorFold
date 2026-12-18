@@ -29,7 +29,7 @@ pub fn plan(p: *buffers.Plan, rows: u32, o: block.Options, cfg: *const Config, c
     const elements = @max(@divFloor(o.index_budget, 12), 16 * nk);
     // Reindex additionally holds candidate positions, so its row budget divides by 16.
     const candidate_elements = @max(@divFloor(o.index_budget, 16), 16 * candidate_keys);
-    const stream_bytes = @max(longpf.budget, longpf.splits(keys) * 2 * topk * 8);
+    const stream_bytes = @max(longpf.budgetBytes(), longpf.splits(keys) * 2 * topk * 8);
     const sizes = [_]struct { []const u8, i64 }{
         .{ "L." ++ tag ++ "ix.scores", elements * 4 },
         .{ "L." ++ tag ++ "ix.keys", @max(elements * 8, @divFloor(stream_bytes, 2)) },

@@ -75,6 +75,12 @@ pub fn emitReplay(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widt
     return emitPart(a, cfg, w, o, layers, n, start, part == .whole, part);
 }
 
+/// `emitReplay` recording layer/MoE phase boundaries into `marks` (for sequential layer-major prefill).
+pub fn emitReplayMarked(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widths, o: block.Options, layers: []const u32, n: i64, start: i64, part: Part, marks: *std.ArrayList(usize)) ![]calls.Call {
+    if (layers.len == 0) return error.Unsupported;
+    return emitMarked(a, cfg, w, o, layers, n, start, part == .whole, part, marks);
+}
+
 /// The calls of a prefill segment of `n` rows from `start` over `layers`, plus final norm + head when `head`.
 pub fn emitPrefill(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widths, o: block.Options, layers: []const u32, n: i64, start: i64, head: bool) ![]calls.Call {
     return emitPart(a, cfg, w, o, layers, n, start, head, .whole);

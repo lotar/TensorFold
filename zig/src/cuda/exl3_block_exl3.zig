@@ -90,6 +90,8 @@ pub const gm2Shape = gmk.gm2Shape;
 pub const V3 = gmk.V3;
 pub const v3_variants = gmk.v3_variants;
 pub const gm3Symbol = gmk.gm3Symbol;
+pub const gm3_gu1_fixed_k2s = gmk.gm3_gu1_fixed_k2s;
+pub const gm3Gu1FixedSymbol = gmk.gm3Gu1FixedSymbol;
 pub const v3Of = gmk.v3Of;
 pub const gmV3 = gmk.gmV3;
 pub const v3_default = gmk.v3_default;
@@ -149,6 +151,9 @@ pub const Functions = struct {
     /// gm2_kernel at GU2 (128-member gate / up, two inputs): x3gm3.cu's instance (TF_DSV41_GM_GU2)
     gm2_gu2: Gm,
     gm3: [v3_variants.len]Gm,
+    gm3_gu1_fixed: [gm3_gu1_fixed_k2s.len]Gm, // 0077: [0]=K2 5, [1]=K2 6 for v3_variants[1]
+    gm3_rot_q8: cuda.Function, // 0090: fused rot_in + k16-permuted E4M3 quantization
+    gm3_fp8_gu: [gm3_gu1_fixed_k2s.len]Gm, // 0090: [0]=K2 5, [1]=K2 6 FP8 mma.m16n8k32.e4m3 gate/up (3 CTAs/SM)
     epi: [3][epi_pds.len][ranges.len]cuda.Function, // [EpiKind][pd - 1][range]
 
     pub fn resolveBase(experts: cuda.Module) !Functions {
@@ -195,6 +200,11 @@ pub const Functions = struct {
         f.gm2_dn = try gmResolve(x3gm, gm2DnSymbol(0), gm2Shape(1, 1, dn_tiles[0]), optin);
         f.gm2_gu2 = try gmResolve(x3gm3, gm2GuSymbol(2, gu2_cfg), gm2Shape(2, 2, gu_tiles[gu2_cfg]), optin);
         inline for (v3_variants, 0..) |v, i| f.gm3[i] = try gmResolve(x3gm3, gm3Symbol(v), gm2Shape(v.mats, v.xm, v.t), optin);
+        inline for (gm3_gu1_fixed_k2s, 0..) |k2, i| f.gm3_gu1_fixed[i] = try gmResolve(x3gm3, gm3Gu1FixedSymbol(k2), gm2Shape(2, 2, v3_variants[1].t), optin);
+        f.gm3_rot_q8 = try x3gm3.function("tf_x3gm_rot_quant_e4m3");
+        try f.gm3_rot_q8.allowDynamicShared(32768);
+        f.gm3_fp8_gu[0] = try gmResolve(x3gm3, "tf_x3gm_fp8_gu_k5", .{ .threads = 256, .smem = 26624 }, optin);
+        f.gm3_fp8_gu[1] = try gmResolve(x3gm3, "tf_x3gm_fp8_gu_k6", .{ .threads = 256, .smem = 28672 }, optin);
         f.gm_plan = try x3gm_plan.function("_ZN15dsv41_x3gm_plan11plan_kernelEPKiiiiPiS2_S2_S2_S2_");
         f.gm_rot = .{ .{ try x3gm.function(gm_sym.rot_bf16_1), try x3gm.function(gm_sym.rot_bf16_2) }, .{ try x3gm.function(gm_sym.rot_f16_1), try x3gm.function(gm_sym.rot_f16_2) } };
         return f;
@@ -336,15 +346,30 @@ pub const Ops = struct {
         try go(o.f.ld[if (probe == 3) 1 else 0][c.cfg][c.range].?, o.s, .{ g.nexp, g.N / (16 * nt), g.mats * g.SK * mt }, 128, 0, pdl, &a);
     }
 
+    var x3ld_gridz_cached: ?bool = null;
+
+    fn x3ldGridZTight() bool {
+        if (x3ld_gridz_cached) |v| return v;
+        const v = @import("sys").environment.read(bool, "TF_DSV41_X3LD_GRIDZ", true) catch true;
+        x3ld_gridz_cached = v;
+        return v;
+    }
+
     /// TF_DSV41_X3LD_EPI: x3ld (nt 8) with the gateup_epilogue (`gu`) or down_combine (`dn` / `dnb`) in its tail.
     pub fn x3ldEpi(o: Ops, g: Grouped, kind: EpiKind, pd: u32, epi: Epi) !void {
         const c = try x3ldEpiCheck(g, kind, pd);
         if (epi.ticket == 0 or epi.pick == 0) return error.Shape;
         const mt = (g.maxm + 15) / 16;
+        // 0079: Single shared expert bounds live distinct experts to (slots - 1) * R + 1 (6R+1 backbone, 3R+1 DSpark).
+        const R = g.P / g.slots;
+        const grid_z: usize = if (x3ldGridZTight() and epi.E > 0 and g.slots > 1)
+            @min(g.nexp, @min(@as(usize, @intCast(epi.E)), (g.slots - 1) * R + 1))
+        else
+            g.nexp;
         var a: cuda.Args = .{};
         g.add(&a);
         a.add(epi);
-        try go(o.f.epi[@backingInt(kind)][c.pd][c.range], o.s, .{ g.nexp, g.N / 128, g.mats * g.SK * mt }, 128, 0, false, &a);
+        try go(o.f.epi[@backingInt(kind)][c.pd][c.range], o.s, .{ g.N / 128, g.mats * g.SK * mt, grid_z }, 128, 0, false, &a);
     }
 
     /// x3pf (expert_prefill.grouped): the same Z, MTL member tiles a program.
@@ -384,7 +409,7 @@ pub const Ops = struct {
         a.add(int(x_stride));
         for ([_]u64{ pick, suh0, suh1, out0, out1 }) |v| a.add(v);
         for ([_]usize{ K, slots, E }) |v| a.add(int(v));
-        try go(o.f.rot_in[@backingInt(input)], o.s, .{ rows * slots, K / 128, 2 }, 32, 0, false, &a);
+        try go(o.f.rot_in[@backingInt(input)], o.s, .{ rows * slots, (K / 128 + 3) / 4, 1 }, 128, 0, false, &a);
     }
 
     /// Independent grouping/rotation CTAs share a launch, with no inter-CTA handoff. Invalid picks leave Xh untouched.
@@ -455,11 +480,14 @@ pub const Ops = struct {
     }
 
     pub const gmRot = gmk.gmRot;
+    pub const gmRotQuantE4m3 = gmk.gmRotQuantE4m3;
     pub const gmGateup = gmk.gmGateup;
     pub const gmDown = gmk.gmDown;
     pub const gm2Gateup = gmk.gm2Gateup;
     pub const gm2Down = gmk.gm2Down;
     pub const gm3Gateup = gmk.gm3Gateup;
+    pub const gm3GateupFixed = gmk.gm3GateupFixed;
+    pub const gm3Fp8Gateup = gmk.gm3Fp8Gateup;
     pub const gm3Down = gmk.gm3Down;
     pub const gmPlan = gmk.gmPlan;
     pub const gmDequant = gmk.gmDequant;
@@ -534,6 +562,15 @@ test "x3gm shapes, fits and tuning as the reference tuner" {
     try std.testing.expectEqual([2]usize{ 3, 2 }, gmTuned(&tune_default, null, null, 4096, 6, 384, true, 6, 6));
     try std.testing.expectEqual([2]usize{ 2, 2 }, gmTuned(&tune_default, null, null, 4096, 6, 384, false, 6, 6));
     try std.testing.expectEqual([2]usize{ 5, 4 }, gmTuned(&tune_default, 5, 4, 4096, 6, 384, false, 6, 6));
+    try std.testing.expectEqual([2]usize{ 5, 3 }, v3_default.gu);
+    try std.testing.expectEqual(@as(usize, 9), v3_default.dn);
+    for ([_]usize{ v3_default.gu[0], v3_default.gu[1], v3_default.dn }) |vi| {
+        const v = @import("exl3_block_x3gm.zig").v3_variants[vi];
+        const s3 = gm2Shape(v.mats, v.xm, v.t);
+        try std.testing.expectEqual(@as(u32, 1), v.lean);
+        try std.testing.expectEqual(@as(u32, 4), v.t[2]);
+        try std.testing.expect(s3.smem + 4 * 8 * v.t[1] + 4 <= gm_smem_max);
+    }
 }
 
 test "x3ld_epi checks" {

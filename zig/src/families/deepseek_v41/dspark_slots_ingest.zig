@@ -19,6 +19,14 @@ const proj_check_rounds = core.proj_check_rounds;
 pub fn ingestRound(x: *SlotPass, slots: []const u32, side: bool) !void {
     const r = x.f.runner;
     const b = x.bat.?;
+    if (x.f.paged_rope != null) {
+        var rgs: [16]@import("paged_rope.zig").Range = undefined;
+        for (slots, rgs[0..slots.len]) |sl, *rg| {
+            const pd = b.pend[sl].?;
+            rg.* = .{ .lo = pd.start, .hi = pd.start + pd.n };
+        }
+        try x.f.ensureRopeRanges(rgs[0..slots.len]);
+    }
     const st = if (side) x.side.?.stream else r.stream;
     if (side) try st.wait(x.side.?.mark);
     const prefix: ?[]const u8 = if (side) "w.ovl." else null;
@@ -108,6 +116,7 @@ pub fn projCheck(x: *SlotPass, a: std.mem.Allocator, slots: []const u32, st: cud
 
 /// An ingest of a slot's rows on the device without draining the stream first (dspark_gpu.ingestAsync's form).
 pub fn ingestAsync(x: *SlotPass, slot: u32, start: u64, at: rows.TapsAt, n: u32) !void {
+    try x.f.ensureRope(start, start + n);
     const r = x.f.runner;
     const pos: i32 = @intCast(start);
     try gpu.setPos(r.d, r.addressOf("w.ds.pos") orelse return error.Unbound, pos, r.stream);
@@ -140,6 +149,7 @@ pub fn doIngest(x: *SlotPass, slot: u32, start: u64, at: rows.TapsAt, n: u32) !v
         x.valid[slot] = start + n; // the rows are not on the device: the context restarts after them
         return;
     }
+    try x.f.ensureRope(start, start + n);
     const r = x.f.runner;
     try r.stream.synchronize();
     const pos: i32 = @intCast(start);

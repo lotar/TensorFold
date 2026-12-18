@@ -94,8 +94,16 @@ pub fn sitePieces(s: *Seg, L: u32, which: []const u8, k: i64, overlapped: bool) 
     const next = try coefs(e, 1 - e.coef);
     const b0 = try e.empty(.bf16);
     const fnw = try e.buf("s.L{d}.{s}.fn16", .{ L, which }, .bf16, &.{ 6 * @as(i64, e.cfg.hc_mult), 4 * D });
-    const part = try e.buf("L.mhc.part", .{}, .f32, &.{ n, 4, 40, 32 });
-    const c = try e.buf("L.mhc.c", .{}, .bf16, &.{ n, D });
+    var max_m: i64 = 0;
+    {
+        var pi: i64 = 0;
+        while (pi < k) : (pi += 1) {
+            const r = pieceAt(n, k, pi);
+            max_m = @max(max_m, r[1] - r[0]);
+        }
+    }
+    const part = try e.buf("L.mhc.part", .{}, .f32, &.{ max_m, 4, 40, 32 });
+    const c = try e.buf("L.mhc.c", .{}, .bf16, &.{ max_m, D });
     const g = try gathered(e, which);
     const tap = try tapOf(e, L, which, .boundary);
     const nw = try e.weight("L{d}.{s}", .{ L, if (std.mem.eql(u8, which, "hc_attn")) "attn_norm" else "ffn_norm" }, .f32, &.{D});
@@ -111,8 +119,8 @@ pub fn sitePieces(s: *Seg, L: u32, which: []const u8, k: i64, overlapped: bool) 
         }
         const xr = try rowsOf(e, x, .bf16, r[0], m, 4 * D);
         const nx: [3]Arg = .{ try rowsOf(e, next[0], .f32, r[0], m, 4), try rowsOf(e, next[1], .f32, r[0], m, 4), try rowsOf(e, next[2], .f32, r[0], m, 16) };
-        const pr = try e.view(part.t.role, .f32, &.{ m, 4, 40, 32 }, &.{ 4 * 40 * 32, 40 * 32, 32, 1 }, r[0] * 4 * 40 * 32 * 4);
-        const cr = try rowsOf(e, c, .bf16, r[0], m, D);
+        const pr = try e.view(part.t.role, .f32, &.{ m, 4, 40, 32 }, &.{ 4 * 40 * 32, 40 * 32, 32, 1 }, 0);
+        const cr = try rowsOf(e, c, .bf16, 0, m, D);
         try e.ext("tf_dsv41_mhc_pf_v1.run", &.{
             xr,                                                                          xr,
             try e.view(g.t.role, .bf16, &.{ W, m, D }, &.{ n * D, D, 1 }, r[0] * D * 2), try rowsOf(e, prev[1], .f32, r[0], m, 4),

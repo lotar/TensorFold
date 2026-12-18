@@ -81,6 +81,14 @@ pub fn gm3Symbol(comptime v: V3) [:0]const u8 {
     return std.fmt.comptimePrint("_ZN10dsv41_x3gm10gm3_kernelILi{d}ELi{d}ELi{d}ELi{d}ELi{d}ELi{d}ELi{d}ELi{d}EEEvNS_4ArgsE", .{ v.mats, v.xm, v.t[0], v.t[1], v.t[2], v.t[3], v.t[4], v.lean });
 }
 
+/// 0077: Direct fixed-width GU1 symbols (K2=5 and K2=6) for v3_variants[1] (2,2,2,8,2,4,4,1).
+pub const gm3_gu1_fixed_k2s = [_]u32{ 5, 6 };
+
+pub fn gm3Gu1FixedSymbol(comptime k2: u32) [:0]const u8 {
+    comptime std.debug.assert(k2 == 5 or k2 == 6);
+    return std.fmt.comptimePrint("_ZN10dsv41_x3gm10gm3_gu1_k{d}ILi2ELi2ELi2ELi8ELi2ELi4ELi4ELi1EEEvNS_4ArgsE", .{k2});
+}
+
 /// v3's variants for one projection: gate / up at one or two inputs (xm), or down.
 pub fn v3Of(mats: u32, xm: u32, out: []usize) []usize {
     var n: usize = 0;
@@ -97,7 +105,7 @@ pub fn gmV3() !bool {
 }
 
 /// v3's default variant of a projection (from per-shape timing).
-pub const v3_default: struct { gu: [2]usize, dn: usize } = .{ .gu = .{ 4, 1 }, .dn = 9 };
+pub const v3_default: struct { gu: [2]usize, dn: usize } = .{ .gu = .{ 5, 3 }, .dn = 9 };
 
 /// x3gm.tuned2: (gate/up cfg, down cfg) of a v2 block: forced ids where built, else 0 / 1 by rotated inputs; down 0.
 pub fn gmTuned2(force_gu: ?usize, force_dn: ?usize, shx: bool) [2]usize {
@@ -237,6 +245,19 @@ pub fn gmRot(o: Ops, input: Input, x: u64, x_stride: usize, pick: u64, suh0: u64
     try go(o.f.gm_rot[@backingInt(input)][mats - 1], o.s, .{ (items + 7) / 8, 1, 1 }, 256, 0, false, &a);
 }
 
+/// 0090: Fused rot_in + k16-permuted E4M3 quantization for routed MoE (writes xg8/xu8 + sc0/sc1 in-place in s.ex.z).
+pub fn gmRotQuantE4m3(o: Ops, x: u64, x_stride: usize, pick: u64, suh0: u64, suh1: u64, out0: u64, out1: u64, K: usize, slots: usize, pairs: usize) !void {
+    if (K % 128 != 0 or K > 8192) return error.Shape;
+    const sc0 = out0 + pairs * K;
+    const sc1 = out1 + pairs * K;
+    var a: cuda.Args = .{};
+    a.add(x);
+    a.add(int(x_stride));
+    for ([_]u64{ pick, suh0, suh1, out0, out1, sc0, sc1 }) |v| a.add(v);
+    for ([_]usize{ K, slots, pairs }) |v| a.add(int(v));
+    try go(o.f.gm3_rot_q8, o.s, .{ pairs, 1, 1 }, 256, @intCast(2 * K * 2), false, &a);
+}
+
 /// dsv41_x3gm_gateup_cuda: Xd of every pass's members; `tables`: tg / tu are int64 pointer tables (ragged).
 pub fn gmGateup(o: Ops, xg: u64, xu: u64, tg: u64, tu: u64, order: u64, pe: u64, poff: u64, pcnt: u64, npass: u64, ticket: u64, svh_g: u64, svh_u: u64, suh_d: u64, xd: u64, K: usize, N: usize, k2: u32, shx: bool, cfg: usize, use_ticket: bool, limit: f32, tables: bool) !void {
     const ki = gmK2Index(k2) orelse return error.Unsupported;
@@ -302,6 +323,11 @@ pub fn gm2Down(o: Ops, xd: u64, td: u64, k2e: u64, order: u64, pe: u64, poff: u6
 
 /// x3gm v3 gate/up (gm3_kernel), variant `v` of v3_variants (mats 2, its xm): gm2Gateup's arguments and bits.
 pub fn gm3Gateup(o: Ops, v: usize, xg: u64, xu: u64, tg: u64, tu: u64, k2e: u64, order: u64, pe: u64, poff: u64, pcnt: u64, npass: u64, ticket: u64, svh_g: u64, svh_u: u64, suh_d: u64, xd: u64, K: usize, N: usize, shx: bool, use_ticket: bool, limit: f32, tables: bool) !void {
+    return gm3GateupFixed(o, v, 0, xg, xu, tg, tu, k2e, order, pe, poff, pcnt, npass, ticket, svh_g, svh_u, suh_d, xd, K, N, shx, use_ticket, limit, tables);
+}
+
+/// 0077: gm3Gateup with optional certified uniform routed-only width `fixed_k2` (5 or 6) for GU1 variant 1.
+pub fn gm3GateupFixed(o: Ops, v: usize, fixed_k2: u32, xg: u64, xu: u64, tg: u64, tu: u64, k2e: u64, order: u64, pe: u64, poff: u64, pcnt: u64, npass: u64, ticket: u64, svh_g: u64, svh_u: u64, suh_d: u64, xd: u64, K: usize, N: usize, shx: bool, use_ticket: bool, limit: f32, tables: bool) !void {
     const vv = v3_variants[v];
     if (vv.mats != 2 or vv.xm != @as(u32, if (shx) 1 else 2)) return error.Unsupported;
     if ((K / 16) % vv.t[2] != 0 or N % 128 != 0) return error.Shape;
@@ -313,7 +339,41 @@ pub fn gm3Gateup(o: Ops, v: usize, xg: u64, xu: u64, tg: u64, tu: u64, k2e: u64,
         a.t0 = tg;
         a.t1 = tu;
     }
-    try o.gmLaunch(o.f.gm3[v], a, use_ticket);
+    const kern = if (v == 1 and !shx and tables and fixed_k2 == 5 and o.f.gm3_gu1_fixed[0].per_sm > 0)
+        o.f.gm3_gu1_fixed[0]
+    else if (v == 1 and !shx and tables and fixed_k2 == 6 and o.f.gm3_gu1_fixed[1].per_sm > 0)
+        o.f.gm3_gu1_fixed[1]
+    else
+        o.f.gm3[v];
+    try o.gmLaunch(kern, a, use_ticket);
+}
+
+/// 0090: FP8 E4M3 Tensor Core (mma.m16n8k32.e4m3) routed MoE gate/up for certified uniform K2=5 or K2=6.
+pub fn gm3Fp8Gateup(o: Ops, fixed_k2: u32, xg: u64, xu: u64, tg: u64, tu: u64, k2e: u64, order: u64, pe: u64, poff: u64, pcnt: u64, npass: u64, ticket: u64, svh_g: u64, svh_u: u64, suh_d: u64, xd: u64, K: usize, N: usize, use_ticket: bool, limit: f32, tables: bool) !void {
+    if (K % 64 != 0 or N % 128 != 0 or xu <= xg) return error.Shape;
+    const kern = if (fixed_k2 == 5 and o.f.gm3_fp8_gu[0].per_sm > 0)
+        o.f.gm3_fp8_gu[0]
+    else if (fixed_k2 == 6 and o.f.gm3_fp8_gu[1].per_sm > 0)
+        o.f.gm3_fp8_gu[1]
+    else
+        return error.Unsupported;
+    const half_span = (xu - xg) / 2;
+    const sc0 = xg + half_span;
+    const sc1 = xu + half_span;
+    var a: GmArgs = .{ .x0 = xg, .x1 = xu, .k2e = k2e, .order = order, .pe = pe, .poff = poff, .pcnt = pcnt, .npass = npass, .ticket = if (use_ticket) ticket else 0, .sv0 = svh_g, .sv1 = svh_u, .sd = suh_d, .xd = xd, .K = int(K), .N = int(N), .limit = limit };
+    if (tables) {
+        a.tp0 = tg;
+        a.tp1 = tu;
+    } else {
+        a.t0 = tg;
+        a.t1 = tu;
+    }
+    var ca: cuda.Args = .{};
+    ca.add(a);
+    ca.add(sc0);
+    ca.add(sc1);
+    const sms = if (exl3.gm_sms_cap > 0) @min(o.sms, exl3.gm_sms_cap) else o.sms;
+    try go(kern.f, o.s, .{ sms * kern.per_sm, 1, 1 }, kern.threads, kern.smem, false, &ca);
 }
 
 /// x3gm v3 down (gm3_kernel), variant `v` (mats 1): gm2Down's arguments and bits.

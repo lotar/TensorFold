@@ -61,6 +61,45 @@ pub fn mhcInto(e: *E, layer: ?u32, which: []const u8, mode: Mode, in_place: bool
         .boundary => if (in_place) x else try e.spare(),
     };
     awaitCoefs(e);
+    const proj_mode = e.o.mhc_proj_defer % 10;
+    const proj_scope_ok = (e.o.mhc_proj_defer < 10) or (if (layer) |L| L < e.cfg.layers else false);
+    const proj_rows_ok = (e.n >= e.o.mhc_proj_min_rows);
+    const use_proj_defer = (proj_mode > 0 and proj_scope_ok and proj_rows_ok and mode == .boundary and !in_place and layer != null and e.o.r1 and e.o.mhc_defer and !e.o.mhc_defer_hold);
+    if (use_proj_defer) {
+        // 0059: main stream runs 40-CTA ALL4 MIX=false boundary (1x x/g reads, 0 fn16, 4.5 KiB SMEM);
+        // deferred stream runs single fused proj_coef_kernel on xout + fn16 with disjoint w.mhc.proj_cnt.
+        try e.ext("tf_dsv41_mhc_cuda_v1.run", &.{
+            x,                                                                                                                     xout,
+            try e.buf("w.recv.{s}", .{if (std.mem.eql(u8, which, "hc_ffn")) "attn" else "moe"}, .bf16, &.{ e.o.world, n, D }),     prev[1],
+            prev[2],                                                                                                               prev[0],
+            b0,                                                                                                                    f0,
+            f0,                                                                                                                    try e.buf("L.mhc.part", .{}, .f32, &.{ n, 4, 40, 32 }),
+            try e.buf("L.mhc.c", .{}, .bf16, &.{ n, D }),                                                                          tap,
+            nw,                                                                                                                    try e.buf("w.out", .{}, .bf16, &.{ n, D }),
+            f0,                                                                                                                    f0,
+            f0,                                                                                                                    try e.buf("w.mhc.cnt", .{}, .i32, &.{4}),
+            .{ .i = n },                                                                                                           .{ .i = @backingInt(Mode.final) },
+            .{ .f = E.dec(e.cfg.eps) },                                                                                            .{ .f = E.dec(e.cfg.hc_eps) },
+            .{ .f = E.dec(e.cfg.hc_post_alpha) },                                                                                  .{ .i = e.cfg.hc_sinkhorn_iters },
+            .{ .i = e.o.mhc_spin },                                                                                                .{ .i = 0 },
+        });
+        e.df_side = true;
+        e.df_pending = true;
+        e.df_which_attn = std.mem.eql(u8, which, "hc_attn");
+        try e.ext("tf_dsv41_mhc_cuda_v1.proj_coef", &.{
+            xout,                                                   hc[0],
+            hc[1],                                                  hc[2],
+            try e.buf("L.mhc.part", .{}, .f32, &.{ n, 4, 40, 32 }), next[0],
+            next[1],                                                next[2],
+            try e.buf("w.mhc.proj_cnt", .{}, .i32, &.{4}),          .{ .i = n },
+            .{ .f = E.dec(e.cfg.eps) },                             .{ .f = E.dec(e.cfg.hc_eps) },
+            .{ .f = E.dec(e.cfg.hc_post_alpha) },                   .{ .i = e.cfg.hc_sinkhorn_iters },
+            .{ .i = e.o.mhc_proj_spin },
+        });
+        e.coef = 1 - e.coef;
+        e.cur = 1 - e.cur;
+        return;
+    }
     try e.ext("tf_dsv41_mhc_cuda_v1.run", &.{
         x,                                                                                                                                   xout,
         // the exchange that ran last: the attention's partials at the FFN site, the MoE's at the next attention / final
@@ -132,6 +171,11 @@ pub fn postOnly(e: *E, out: ?calls.Arg) !void {
     });
 }
 
+/// x3ld ring depth: 2 for 2..16-row r1 decode when each warp has an even count of 16-col K steps, else 1.
+pub fn x3ldPd(r1: bool, rows: i64, k: i64, sk: i64) i64 {
+    return if (r1 and rows >= 2 and rows <= 16 and @mod(k, 16 * sk * 4 * 2) == 0) 2 else 1;
+}
+
 /// Router GEMV, top-p prune, group, then routed + shared experts: rot_in, x3ld gate/up, epilogue, x3ld down, combine.
 pub fn moe(e: *E, L: u32) !void {
     const n = e.n;
@@ -164,13 +208,13 @@ pub fn moe(e: *E, L: u32) !void {
     const ucount = try e.buf("{s}.count", .{sc}, .i32, &.{1});
     const members = try e.buf("{s}.members", .{sc}, .i32, &.{ P, n });
     // router_gemv.config / row_tile: the narrow kernel's (2, 0) to 16 rows, then the prefill config (block_wide.zig)
-    const rc = if (e.o.batch_invariant) @import("batch_invariance.zig").routerCfg(n, true) else wide.routerCfg(n);
+    const rc = if (e.o.batch_invariant) @import("batch_invariance.zig").routerCfg(n, true) else wide.routerCfgFor(n, backbone);
     // the route groups in its tail only on the narrow kernel (<= 16 rows) and GE <= 512; else upstream's group follows
     const grouped = @import("batch_invariance.zig").routerFoldGroup(fold, rc, Et, e.o.batch_invariant);
     const scale: f64 = E.dec(e.cfg.routed_scale);
     try e.ext("tf_dsv41_router_gemv_v2.route", &.{
         x,                                                       try e.weight("L{d}.moe.gate", .{L}, .bf16, &.{ ex.count, D }),
-        try e.weight("L{d}.moe.bias", .{L}, .f32, &.{ex.count}), pick,
+        if (e.o.non_bos_guard and backbone and (e.o.rows or e.start > 0) and block.nonBosMask(L).len > 0) try e.weight("L{d}.moe.bias_nb", .{L}, .f32, &.{ex.count}) else try e.weight("L{d}.moe.bias", .{L}, .f32, &.{ex.count}), pick,
         wts,                                                     try e.buf("L.logits", .{}, .f32, &.{ n, ex.count }),
         try e.buf("s.router.cnt", .{}, .i32, &.{128}),           .{ .i = ex.topk },
         .{ .i = slots },                                         .{ .f = scale },
@@ -236,15 +280,27 @@ pub fn moe(e: *E, L: u32) !void {
     const tp_d = try e.buf("{s}.tp_d", .{pre}, .i64, &.{Et});
     const k2_d = try e.buf("{s}.k2_d", .{pre}, .i32, &.{Et});
     const svh_d = try e.buf("{s}.svh_d", .{pre}, .f16, &.{ Et, D });
-    const y = try e.buf("{s}.y", .{sc}, .f32, &.{ rows * slots, D });
+    const y = if (!e.o.r1 or !fold or e.o.x3ld_epi) try e.buf("{s}.y", .{sc}, .f32, &.{ rows * slots, D }) else try e.empty(.f32);
+    const pd_gu = x3ldPd(e.o.r1, n, D, 4);
+    const pd_dn = x3ldPd(e.o.r1, n, I, 1);
     // after a prune, kit_weights' fp16 rounding (a pointwise op the forward runs) gives new weights
     const cw = if (!fold) try e.buf("L.wts16", .{}, .f32, &.{ n, slots }) else wts;
-    const out = try e.buf("L.moe", .{}, if (e.o.r1 and backbone) .bf16 else .f32, &.{ n, D });
+    const out = try e.buf("L.moe", .{}, if (e.o.r1) .bf16 else .f32, &.{ n, D });
     const limit: Arg = .{ .f = E.dec(e.cfg.swiglu_limit) };
     if (e.o.x3ld_epi) {
         // TF_DSV41_X3LD_EPI: the same x3ld work with the epilogues in its tail behind a last-arrival ticket; same bits
         const mt = std.math.divCeil(i64, n, 16) catch unreachable;
         const ticket = try e.buf("{s}.epi", .{sc}, .i32, &.{@max(P * mt * @divExact(I, 128), n * @divExact(D, 128))});
+        if (e.o.expert_slab and backbone) {
+            try e.glue("expert_slab_decode_epi", &.{
+                pick,        tp_g,        tp_u,            tp_d,            .{ .i = L },     .{ .i = n }, .{ .i = slots },
+                xg,          xu,          xd,              k2_g,            k2_u,            k2_d,        uids,
+                ucount,      members,     z,               svh_g,           svh_u,           suh_d,       svh_d,
+                y,           cw,          out,             ticket,          .{ .i = D },     .{ .i = I }, .{ .i = P },
+                .{ .i = Et }, .{ .i = gu[0] }, .{ .i = gu[1] }, .{ .i = dn[0] }, .{ .i = dn[1] }, limit, x,
+            });
+            return;
+        }
         try e.ext("tf_dsv41_x3ld_epi_v1.gateup", &.{
             xg,          xu,          tp_g,         tp_u,            k2_g,            k2_u,        uids,        ucount,
             members,     z,           .{ .i = 2 },  .{ .i = D },     .{ .i = I },     .{ .i = P }, .{ .i = 4 }, .{ .i = slots },
@@ -259,19 +315,22 @@ pub fn moe(e: *E, L: u32) !void {
         });
         return;
     }
+    if (e.o.expert_slab and backbone) {
+        try e.glue("expert_slab_decode", &.{ pick, tp_g, tp_u, tp_d, .{ .i = L }, .{ .i = n }, .{ .i = slots } });
+    }
     try e.ext("tf_dsv41_x3ld_v1.grouped", &.{
-        xg,              xu,
-        tp_g,            tp_u,
-        k2_g,            k2_u,
-        uids,            ucount,
-        members,         z,
-        .{ .i = 2 },     .{ .i = D },
-        .{ .i = I },     .{ .i = P },
-        .{ .i = 4 },     .{ .i = slots },
-        .{ .i = 2 },     .{ .i = 8 },
-        .{ .i = 1 },     .{ .i = 0 },
-        .{ .i = gu[0] }, .{ .i = gu[1] },
-        .{ .b = false },
+        xg,                              xu,
+        tp_g,                            tp_u,
+        k2_g,                            k2_u,
+        uids,                            ucount,
+        members,                         z,
+        .{ .i = 2 },                     .{ .i = D },
+        .{ .i = I },                     .{ .i = P },
+        .{ .i = 4 },                     .{ .i = slots },
+        .{ .i = 2 },                     .{ .i = 8 },
+        .{ .i = pd_gu },                 .{ .i = 0 },
+        .{ .i = gu[0] },                 .{ .i = gu[1] },
+        .{ .b = e.o.r1 and !group_rot },
     });
     try e.ext("tensorfold_exl3_experts_v1.gateup_epilogue", &.{
         z,               pick,
@@ -283,9 +342,9 @@ pub fn moe(e: *E, L: u32) !void {
         limit,           .{ .i = 1 },
     });
     try e.ext("tf_dsv41_x3ld_v1.grouped", &.{
-        xd,          xd,          tp_d,        tp_d,        k2_d,            k2_d,            uids,            ucount,
-        members,     z,           .{ .i = 1 }, .{ .i = I }, .{ .i = D },     .{ .i = P },     .{ .i = 1 },     .{ .i = slots },
-        .{ .i = 2 }, .{ .i = 8 }, .{ .i = 1 }, .{ .i = 0 }, .{ .i = dn[0] }, .{ .i = dn[1] }, .{ .b = false },
+        xd,          xd,          tp_d,            tp_d,        k2_d,            k2_d,            uids,             ucount,
+        members,     z,           .{ .i = 1 },     .{ .i = I }, .{ .i = D },     .{ .i = P },     .{ .i = 1 },      .{ .i = slots },
+        .{ .i = 2 }, .{ .i = 8 }, .{ .i = pd_dn }, .{ .i = 0 }, .{ .i = dn[0] }, .{ .i = dn[1] }, .{ .b = e.o.r1 },
     });
     try e.ext("tensorfold_exl3_experts_v1.down_combine", &.{
         z,               pick,
@@ -305,7 +364,12 @@ pub fn engram(e: *E, L: u32) !void {
     const N: i64 = (@as(i64, e.cfg.engram_max_ngram) + 1) * D;
     const kv = try e.buf("L.engram.kv", .{}, .bf16, &.{ n, N });
     try e.glue("engram_rows", &.{ try e.buf("L.engram.rows", .{}, .bf16, &.{ n, K }), .{ .i = L } });
-    try e.upstream(try e.fmt("L{d}.engram.wkv", .{L}), try e.buf("L.engram.rows", .{}, .bf16, &.{ n, K }), K, N, kv);
+    const wkv = try e.fmt("L{d}.engram.wkv", .{L});
+    const rows = try e.buf("L.engram.rows", .{}, .bf16, &.{ n, K });
+    if (e.w.plain(wkv))
+        try e.plain(.{ .w = wkv, .x = rows, .y = kv, .k = @intCast(K), .n = @intCast(N) })
+    else
+        try e.upstream(wkv, rows, K, N, kv);
     const qk = try e.weight("L{d}.engram.qk", .{L}, .f32, &.{ e.cfg.hc_mult, D });
     try e.triton("_fuse_dec", .{ n, 1, 1 }, &.{
         .{ .name = "X", .arg = try e.streams() },                              .{ .name = "x_stride", .arg = .{ .i = 4 * D } },
@@ -325,7 +389,12 @@ pub fn finish(e: *E) !void {
     const D: i64 = e.cfg.hidden;
     const V: i64 = (try @import("partition.zig").share(e.cfg.vocab, e.o.rank, e.o.world)).len;
     const logits = try e.buf("w.logits", .{}, .f32, &.{ e.n, V });
-    try e.upstream("head", try e.buf("w.out", .{}, .bf16, &.{ e.n, D }), D, V, logits);
-    // the EXL3 kit rounds logits to bf16; the release keeps the reference's FP32 logits (D§5.5)
-    if (e.o.format != .release_fp8) try e.glue("kit_logits", &.{logits});
+    if (e.o.format != .release_fp8 and e.o.r1) {
+        // 0062: fuse EXL3 BF16-kit logit rounding directly into head store4 epilogue (0 extra DRAM traffic).
+        try e.upstreamKit("head", try e.buf("w.out", .{}, .bf16, &.{ e.n, D }), D, V, logits);
+    } else {
+        try e.upstream("head", try e.buf("w.out", .{}, .bf16, &.{ e.n, D }), D, V, logits);
+        // the EXL3 kit rounds logits to bf16; the release keeps the reference's FP32 logits (D§5.5)
+        if (e.o.format != .release_fp8) try e.glue("kit_logits", &.{logits});
+    }
 }

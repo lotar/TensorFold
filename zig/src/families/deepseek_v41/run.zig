@@ -57,7 +57,10 @@ pub const Runner = struct {
     /// role -> device address
     addrs: std.StringHashMapUnmanaged(u64) = .empty,
     owned: std.ArrayList(cuda.DeviceBuffer) = .empty,
+    carve: ?*cuda.Carveout = null,
+    carve_bufs: std.ArrayList(cuda.DeviceBuffer) = .empty,
     scratch: ?cuda.DeviceBuffer = null,
+    scratch_carved: bool = false,
     /// the forward's glue steps (forward.zig: positions, exchanges over the Collective, Engram rows, kit roundings)
     glue: ?Glue = null,
     /// TF_DSV41_PROFILE: the eager decode windows' calls timed (profile.zig's Profile, set at engine open)
@@ -104,7 +107,12 @@ pub const Runner = struct {
     pub fn deinit(r: *Runner) void {
         for (r.owned.items) |*b| b.free();
         r.owned.deinit(r.gpa);
-        if (r.scratch) |*s| s.free();
+        if (r.carve) |c| {
+            for (r.carve_bufs.items) |b| c.give(b);
+            if (r.scratch_carved) if (r.scratch) |s| c.give(s);
+        }
+        r.carve_bufs.deinit(r.gpa);
+        if (!r.scratch_carved) if (r.scratch) |*s| s.free();
         var it = r.addrs.keyIterator();
         while (it.next()) |k| r.gpa.free(k.*);
         r.addrs.deinit(r.gpa);
@@ -152,10 +160,67 @@ pub const Runner = struct {
     }
 
     /// Allocates every role of `plan`: persistent roles one buffer each (but external ones), the rest one zeroed arena.
+    /// When `r.carve` (TF_CUDA_CARVEOUT=1) has spare space after KV placement, large buffers are placed there first.
+    /// Mutually exclusive index scratch pairs (L.ix.stream / L.ix.scores) share one region sized to max(a, b).
     pub fn bind(r: *Runner, plan: *const buffers.Plan) !void {
+        const alias_pairs = [_][2][]const u8{
+            .{ "L.ix.stream", "L.ix.scores" },
+            .{ "L.pf.ix.stream", "L.pf.ix.scores" },
+        };
+        var active_alias: [alias_pairs.len]bool = .{ false, false };
+        for (alias_pairs, 0..) |pair, i| {
+            if (plan.sizes.contains(pair[0]) and plan.sizes.contains(pair[1]) and
+                !r.addrs.contains(pair[0]) and !r.addrs.contains(pair[1]))
+            {
+                active_alias[i] = true;
+            }
+        }
+        const AliasHelper = struct {
+            fn isSkipped(k: []const u8, active: [alias_pairs.len]bool) bool {
+                for (alias_pairs, active) |pair, on| if (on and std.mem.eql(u8, k, pair[0])) return true;
+                return false;
+            }
+            fn effSize(p: *const buffers.Plan, k: []const u8, v: u64, active: [alias_pairs.len]bool) u64 {
+                for (alias_pairs, active) |pair, on| {
+                    if (on and std.mem.eql(u8, k, pair[1])) return @max(v, p.sizes.get(pair[0]).?);
+                }
+                return v;
+            }
+        };
+
+        var carved_bytes: u64 = 0;
+        if (r.carve) |c| {
+            const Item = struct { key: []const u8, size: u64, persistent: bool };
+            var cands: std.ArrayList(Item) = .empty;
+            defer cands.deinit(r.gpa);
+            for (plan.sizes.keys(), plan.sizes.values()) |k, raw_v| {
+                if (AliasHelper.isSkipped(k, active_alias)) continue;
+                const v = AliasHelper.effSize(plan, k, raw_v, active_alias);
+                const pers = buffers.scopeOf(k) == .persistent;
+                if (pers and r.addrs.contains(k)) continue;
+                if (v < (1 << 20)) continue; // keep carveout's 64-span table for >=1 MiB buffers
+                try cands.append(r.gpa, .{ .key = k, .size = v, .persistent = pers });
+            }
+            std.mem.sort(Item, cands.items, {}, struct {
+                fn lessThan(_: void, a: Item, b: Item) bool {
+                    if (a.persistent != b.persistent) return a.persistent; // persistent roles first
+                    return a.size > b.size;
+                }
+            }.lessThan);
+            for (cands.items) |item| {
+                if (c.spans.n + 2 >= cuda.carveout.Spans.max) break;
+                if (c.freeBytes() < item.size) continue;
+                const b = (try c.take(@intCast(item.size))) orelse continue;
+                try r.carve_bufs.append(r.gpa, b);
+                try r.addrs.put(r.gpa, try r.gpa.dupe(u8, item.key), b.ptr);
+                carved_bytes += item.size;
+            }
+        }
         var arena_bytes: u64 = 0;
-        for (plan.sizes.keys(), plan.sizes.values()) |k, v| {
-            if (buffers.scopeOf(k) == .persistent and r.addrs.contains(k)) continue;
+        for (plan.sizes.keys(), plan.sizes.values()) |k, raw_v| {
+            if (AliasHelper.isSkipped(k, active_alias)) continue;
+            if (r.addrs.contains(k)) continue;
+            const v = AliasHelper.effSize(plan, k, raw_v, active_alias);
             if (buffers.scopeOf(k) == .persistent) {
                 const b = try cuda.DeviceBuffer.alloc(r.d, v);
                 try b.fill8(0, null);
@@ -163,16 +228,51 @@ pub const Runner = struct {
                 try r.addrs.put(r.gpa, try r.gpa.dupe(u8, k), b.ptr);
             } else arena_bytes += std.mem.alignForward(u64, v, 256);
         }
-        const arena = try cuda.DeviceBuffer.alloc(r.d, arena_bytes);
-        try arena.fill8(0, null);
-        try r.owned.append(r.gpa, arena);
-        var at: u64 = 0;
-        for (plan.sizes.keys(), plan.sizes.values()) |k, v| {
-            if (buffers.scopeOf(k) == .persistent) continue;
-            try r.addrs.put(r.gpa, try r.gpa.dupe(u8, k), arena.ptr + at);
-            at += std.mem.alignForward(u64, v, 256);
+        if (arena_bytes > 0) {
+            const arena = blk: {
+                if (r.carve) |c| if (c.spans.n + 1 < cuda.carveout.Spans.max) if (try c.take(@intCast(arena_bytes))) |cb| {
+                    try r.carve_bufs.append(r.gpa, cb);
+                    carved_bytes += arena_bytes;
+                    break :blk cb;
+                };
+                const ab = try cuda.DeviceBuffer.alloc(r.d, arena_bytes);
+                try ab.fill8(0, null);
+                try r.owned.append(r.gpa, ab);
+                break :blk ab;
+            };
+            var at: u64 = 0;
+            for (plan.sizes.keys(), plan.sizes.values()) |k, raw_v| {
+                if (AliasHelper.isSkipped(k, active_alias)) continue;
+                if (buffers.scopeOf(k) == .persistent or r.addrs.contains(k)) continue;
+                const v = AliasHelper.effSize(plan, k, raw_v, active_alias);
+                try r.addrs.put(r.gpa, try r.gpa.dupe(u8, k), arena.ptr + at);
+                at += std.mem.alignForward(u64, v, 256);
+            }
         }
-        r.scratch = try cuda.DeviceBuffer.alloc(r.d, 64 << 20);
+        for (alias_pairs, active_alias) |pair, on| {
+            if (!on) continue;
+            if (r.addrs.get(pair[1])) |addr| {
+                try r.addrs.put(r.gpa, try r.gpa.dupe(u8, pair[0]), addr);
+                const saved = @min(plan.sizes.get(pair[0]).?, plan.sizes.get(pair[1]).?);
+                std.log.scoped(.dsv41).info("index scratch alias: {s} -> {s} ({d} MiB saved)", .{ pair[0], pair[1], saved >> 20 });
+            }
+        }
+        const scratch_len: usize = 64 << 20;
+        if (r.carve) |c| {
+            if (c.spans.n < cuda.carveout.Spans.max) if (try c.take(scratch_len)) |sb| {
+                r.scratch = sb;
+                r.scratch_carved = true;
+                carved_bytes += scratch_len;
+            };
+        }
+        if (r.scratch == null) {
+            r.scratch = try cuda.DeviceBuffer.alloc(r.d, scratch_len);
+        }
+        if (r.carve) |c| if (carved_bytes > 0) {
+            try r.d.synchronize();
+            const spans = r.carve_bufs.items.len + @as(usize, if (r.scratch_carved) 1 else 0);
+            std.log.scoped(.dsv41).info("display carveout: extra buffers: {d} MiB across {d} spans ({d} MiB free in carveout)", .{ carved_bytes >> 20, spans, c.freeBytes() >> 20 });
+        };
     }
 
     /// A role's device address (state.zig and the glue write through it).

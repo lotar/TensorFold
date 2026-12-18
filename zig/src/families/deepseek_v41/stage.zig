@@ -77,6 +77,25 @@ pub fn experts(gpa: std.mem.Allocator, io: Io, pack: *const Pack, x: *const plan
     return out;
 }
 
+/// Scales-only routed expert load (when backbone trellises are served by expert_slab.zig).
+pub fn expertsScalesOnly(gpa: std.mem.Allocator, io: Io, pack: *const Pack, x: *const plan.ExpertsPlan) !ExpertsImage {
+    const n = x.form.exl3.layout.count();
+    const kpart = 2 * @as(u64, x.form.exl3.layout.k_tiles) * 16;
+    const npart = 2 * @as(u64, x.form.exl3.layout.n_tiles) * 16;
+    var out: ExpertsImage = .{ .trellis = &.{}, .suh = &.{}, .svh = &.{}, .k2 = &.{}, .offsets = &.{} };
+    errdefer out.deinit(gpa);
+    out.suh = try gpa.alloc(u8, @intCast(n * kpart));
+    out.svh = try gpa.alloc(u8, @intCast(n * npart));
+    out.k2 = try gpa.alloc(i32, n);
+    var buf: [256]u8 = undefined;
+    for (x.form.exl3.parts, x.form.exl3.prefixes, 0..) |p, pre, e| {
+        out.k2[e] = @intCast(p.group.k2());
+        try pack.read(io, try pack.need(try std.fmt.bufPrint(&buf, "{s}.suh", .{pre})), p.suh, out.suh[@intCast(e * kpart)..][0..@intCast(kpart)]);
+        try pack.read(io, try pack.need(try std.fmt.bufPrint(&buf, "{s}.svh", .{pre})), p.svh, out.svh[@intCast(e * npart)..][0..@intCast(npart)]);
+    }
+    return out;
+}
+
 const testing = std.testing;
 const image = @import("pack.zig").image;
 

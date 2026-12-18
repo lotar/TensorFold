@@ -59,6 +59,6 @@ test "legacy world two exact ordered WR chains and completion pressure on one an
         while (fake.Fake.inflight > 0) try wire.reap();
         try std.testing.expectEqual(@as(u64, 0), fake.Fake.outside);
         try std.testing.expect(fake.Fake.max_inflight <= 2 << 20);
-        try std.testing.expect(fake.Fake.polls > 0);
+        try std.testing.expect(fake.Fake.polls.load(.acquire) > 0);
     }
 }

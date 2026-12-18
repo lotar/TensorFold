@@ -61,6 +61,11 @@ pub fn promptMulti(f: *Forward, segs: []const MultiSeg) !void {
     f.multi = &m;
     defer f.multi = null;
     try enterRun(f, &m);
+    if (f.paged_rope != null) {
+        var rgs: [16]@import("paged_rope.zig").Range = undefined;
+        for (segs, rgs[0..segs.len]) |sg, *rg| rg.* = .{ .lo = sg.start, .hi = sg.start + sg.ids.len };
+        try f.ensureRopeRanges(rgs[0..segs.len]);
+    }
     st.layers = layers;
     st.moe = 0;
     st.taps_rows = 0;
@@ -161,6 +166,11 @@ pub fn finishMulti(f: *Forward, slots: []const u32, out: []Replayed) !void {
     f.multi = &m;
     defer f.multi = null;
     try enterRun(f, &m);
+    if (f.paged_rope != null) {
+        var rgs: [16]@import("paged_rope.zig").Range = undefined;
+        for (segs, rgs[0..segs.len]) |sg, *rg| rg.* = .{ .lo = sg.start, .hi = sg.start + sg.ids.len };
+        try f.ensureRopeRanges(rgs[0..segs.len]);
+    }
     st.layers = layers;
     st.moe = 0;
     st.taps_rows = 0;
@@ -212,6 +222,7 @@ pub fn finish(f: *Forward) !void {
     st.layers = layers;
     st.moe = 0;
     f.runner.glue = .{ .ctx = f, .run = glueFn };
+    try f.ensureRope(t.r0, t.r0 + t.m);
     try longpf.window(&st.long, f.gpa, f.runner, f.kv, t.r0, cs);
     if (f.runner.prof) |pr| pr.prefillRows(@intCast(t.m), true);
     f.last_rows = 0;

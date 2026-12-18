@@ -32,6 +32,11 @@ pub fn selectionGlue(k: anytype, r: *run.Runner, c: *const calls.Call, step: []c
         try k.visibleCounts(try r.tensorAddr(sel), @intCast(sel.shape[1]), try r.tensorAddr(x[2].arg.t), @intCast(x[3].arg.i), @intCast(sel.shape[0]), try r.tensorAddr(x[1].arg.t));
         return true;
     }
+    if (std.mem.eql(u8, step, "iota_vis")) {
+        const sel = x[0].arg.t;
+        try k.iotaVis(try r.tensorAddr(sel), try r.tensorAddr(x[1].arg.t), try r.tensorAddr(x[2].arg.t), @intCast(sel.shape[0]), @intCast(sel.shape[1]), @intCast(x[3].arg.i));
+        return true;
+    }
     if (std.mem.eql(u8, step, "block_pos")) {
         const v: i32 = @intCast(x[1].arg.i);
         try r.d.check(r.d.api.cuMemsetD32Async(try r.tensorAddr(x[0].arg.t), @bitCast(v), 1, r.stream.handle), "cuMemsetD32Async");
@@ -148,6 +153,14 @@ pub fn glueFn(ctx: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!vo
     if (std.mem.eql(u8, step, "engram_rows")) {
         if (g) |gr| return f.engramGathered(gr, r, c);
         return f.engramRows(r, c);
+    }
+    if (std.mem.eql(u8, step, "expert_slab_decode")) {
+        if (f.expert_slab) |slab| return slab.ensureDecode(r, c);
+        return;
+    }
+    if (std.mem.eql(u8, step, "expert_slab_decode_epi")) {
+        if (f.expert_slab) |slab| return slab.runDecodeEpiSplit(r, c);
+        return;
     }
     return glueMissing(step);
 }

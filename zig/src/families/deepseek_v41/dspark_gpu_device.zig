@@ -34,6 +34,10 @@ pub fn afterPick(ctx: *anyopaque, pick: fwd.Forward.PickDevice) anyerror!void {
 /// after_sample, every rank: the window's accept on the device (ds_accept_rows), then the pass as afterPick.
 pub fn afterSample(ctx: *anyopaque, row0: u32, n: u32, chosen: u64) anyerror!void {
     const x: *GpuPass = @ptrCast(@alignCast(ctx));
+    if (chosen == 0 or n == 0) {
+        x.armed = null;
+        return;
+    }
     const a = x.armed orelse return;
     if (!a.sampled) return;
     x.armed = null;
@@ -97,6 +101,7 @@ pub fn devOn(x: *const GpuPass) bool {
 
 /// The device path: the statics from pinned staging (no sync), the pass (its graph once checks passed), the event.
 pub fn devLaunch(x: *GpuPass, anchor: u32, start: u64) !void {
+    try x.f.ensureRope(start, start + @as(u64, @intCast(x.f.cfg.dspark_block)));
     const d = x.dev.?;
     const st = x.st;
     const sv = try d.statics(0, @intCast(st.len64()), @intCast(st.len32()));
@@ -169,6 +174,10 @@ pub fn glueFn(ctx: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!vo
         const recv = try r.tensorAddr(c.args[1].arg.t);
         try comm.allGather(rows, recv, n * D, .bf16, s);
         return k.embedSum(recv, Wd, n, D, try r.tensorAddr(c.args[0].arg.t));
+    }
+    if (std.mem.eql(u8, step, "exchange")) {
+        const part = c.args[0].arg.t;
+        return comm.allGather(try r.tensorAddr(part), try r.tensorAddr(c.args[1].arg.t), numel(part), .bf16, s);
     }
     if (std.mem.eql(u8, step, "exchange_f32")) {
         const part = c.args[0].arg.t;

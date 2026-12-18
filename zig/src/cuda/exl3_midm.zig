@@ -16,12 +16,12 @@ pub const mpg_variants = blk: {
     break :blk vs;
 };
 
-/// linear_wc (17-128 rows, 4- and 6-bit mul1): 16 mt rows a program, ks k steps a stage, fold: every split in one.
+/// linear_wc (17-128 rows, 4-, 5- and 6-bit mul1): 16 mt rows a program, ks k steps a stage, fold: every split in one.
 pub const Wc = struct { halves: u32, mt: u32, ks: u32, fold: bool };
 pub const wc_variants = blk: {
-    var vs: [16]Wc = undefined;
+    var vs: [24]Wc = undefined;
     var i: usize = 0;
-    for ([_]u32{ 8, 12 }) |h| for ([_]bool{ false, true }) |f| for ([_]u32{ 2, 4 }) |mt| for ([_]u32{ 2, 4 }) |ks| {
+    for ([_]u32{ 8, 10, 12 }) |h| for ([_]bool{ false, true }) |f| for ([_]u32{ 2, 4 }) |mt| for ([_]u32{ 2, 4 }) |ks| {
         vs[i] = .{ .halves = h, .mt = mt, .ks = ks, .fold = f };
         i += 1;
     };
@@ -36,7 +36,7 @@ pub fn wcShared(v: Wc) u32 {
 
 /// linear.cu dispatch_wc: which linear_wc takes m rows of this weight, or null for the mid-M kernels.
 pub fn wcPick(w: Weight, m: usize, sk: u32, wk: u32, min_rows: usize) ?usize {
-    if (w.codebook != .mul1 or (w.halves != 8 and w.halves != 12)) return null;
+    if (w.codebook != .mul1 or (w.halves != 8 and w.halves != 10 and w.halves != 12)) return null;
     const per_warp = w.k / 16 / sk / wk;
     if (per_warp % 2 != 0 or m < min_rows or m > 128) return null;
     const nb = w.n / 128;

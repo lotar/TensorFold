@@ -382,3 +382,7 @@ test {
     _ = @import("index_scratch_test.zig");
     _ = @import("request_admission_test.zig");
 }
+
+test {
+    _ = @import("prefill_scratch_test.zig");
+}

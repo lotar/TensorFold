@@ -30,11 +30,13 @@ const slots_mod = @import("slots.zig");
 const batch = @import("batch.zig");
 const samp = @import("sampling_gpu.zig");
 const gg = @import("grammar_gpu.zig");
+const vision = @import("vision_open.zig");
 const dspark_rows = @import("dspark_rows.zig");
 const dspark_slots = @import("dspark_slots.zig");
 const l2pf_mod = @import("l2pf.zig");
 const iface = @import("draft/iface.zig");
 const cuda_stage = @import("cuda_stage.zig");
+const paged_rope_mod = @import("paged_rope.zig");
 const stage = @import("stage_range.zig");
 /// The files `boot` opens under TF_DSV41_ASSETS, and the refusal that names them when it is unset (serve_engine.zig).
 pub const asset_names = struct {
@@ -45,6 +47,7 @@ pub const asset_names = struct {
 };
 pub const Options = struct {
     drafts: bool = true,
+    vision: ?@import("engine_api").VisionOpen = null,
     /// rows a prefill window takes (the decode buckets the plan sizes for) when the prompt runs as decode windows
     prefill_rows: u32 = 16,
     /// the prompt through the forward's own prefill (2,048-row segments) instead: TF_DSV41_OWN_PREFILL (default on)
@@ -111,6 +114,7 @@ pub const Model = struct {
     progress: @import("round_progress.zig").Progress,
     /// the boot check's figures before the pool, for its measured end (kv_state.afterBoot)
     boot_check: ?kvs.Boot = null,
+    paged_rope: ?*paged_rope_mod.PagedRope = null,
     /// TF_CUDA_CARVEOUT=1: the display carveout the KV pool's family tensors go to first; closed after the pool
     carve: ?*cuda.Carveout = null,
     slot_set: ?*slots_mod.SlotSet = null,
@@ -121,8 +125,12 @@ pub const Model = struct {
     sampler: ?*samp.GpuSampler = null,
     /// structured output's masks, every rank (rank 0 stages each pick's grammar rows; followers mask what it sends)
     grammar: ?*gg.Masks = null,
+    vision_config: ?vision.Config = null,
     /// TF_DSV41_L2PF (l2pf.zig): the filled prefetch tables and the runner's side stream
     l2pf: ?*l2pf_mod.L2pf = null,
+    /// TF_DSV41_EXPERT_CACHE_GIB (expert_slab.zig): NVMe LFU/LRU slab cache for backbone routed experts
+    expert_slab: ?*@import("expert_slab.zig").Slab = null,
+
     /// The served engine's DSpark pass: several slots' (slot_pass), else the one-slot pass; null without drafts.
     pub fn draftPass(m: *Model) ?iface.Pass {
         if (m.slot_pass) |x| return x.pass();
@@ -160,6 +168,7 @@ pub const Model = struct {
         m.slot_pass = null;
         m.sampler = null;
         m.grammar = null;
+        m.vision_config = null;
         m.dev_arena = null;
         m.supervisor = null;
         m.carve = null;
@@ -232,6 +241,14 @@ pub const Model = struct {
         var cache: ?prepared.Cache = if (prepared_boot) |*b| b.takeCache() else null;
         defer if (cache) |*c| c.deinit();
         m.cfg = if (prepared_boot) |b| b.cfg else try Config.readBound(gpa, io, pack_dir, o.bound, false);
+        const vision_boot = @import("vision_boot.zig");
+        const requested_vision = if (m.tcfg.rank == 0) try vision_boot.fromEnv(o.vision) else null;
+        const selected_vision = try vision_boot.select(&m.session.plan, requested_vision);
+        if (selected_vision) |requested| {
+            const path = try std.fs.path.join(a, &.{ pack_dir, "config.json" });
+            const text = try cwd.readFileAlloc(io, path, a, .limited(1 << 24));
+            m.vision_config = try vision.readConfig(a, text, requested);
+        }
         // the release's FP8 blocks parse (Metal runs them); refused here, before any pack or launch on CUDA
         try @import("cuda_format.zig").admit(&m.kernels, &m.ctx, io, &m.cfg, m.tcfg.rank, world);
         try @import("block_admission.zig").serving(&m.cfg, world);
@@ -245,8 +262,12 @@ pub const Model = struct {
         m.pl = try cuda_stage.buildPlan(gpa, &m.cfg, &m.pack, m.tcfg.rank, world, blocks, o, float_linear);
         try load.admitPlan(io, &m.cfg, &m.pack, &m.pl);
         m.weights = .{ .gpa = gpa, .digest = false }; // no weights check reads the digests here (load.zig)
+        const expert_slab_mod = @import("expert_slab.zig");
+        const slab_gib = try expert_slab_mod.Slab.cacheGibEnv();
+        const use_slab = slab_gib != null and world == 1 and m.cfg.format == .exl3;
         // TF_DSV41_PREPARED (prepared.zig): each layer's host images read back instead of rebuilt from the pack
-        if (prepared_boot == null and !cuda_stage.isStaged(o)) cache = try prepared.Cache.fromEnv(gpa, io, &m.pack, try prepared.keyFor(&m.cfg, m.tcfg.rank, world, blocks, o.drafts));
+        if (use_slab and prepared_boot != null) return error.Unsupported;
+        if (!use_slab and prepared_boot == null and !cuda_stage.isStaged(o)) cache = try prepared.Cache.fromEnv(gpa, io, &m.pack, try prepared.keyFor(&m.cfg, m.tcfg.rank, world, blocks, o.drafts));
         var t_build: i96 = 0;
         var t_upload: i96 = 0;
         const t_load = std.Io.Clock.awake.now(io).toNanoseconds();
@@ -254,7 +275,7 @@ pub const Model = struct {
         for (m.pl.layers, 0..) |*l, i| {
             var reading: @import("core").checkpoint_read_ahead.Scope = .{};
             defer reading.deinit();
-            var b: named.Builder = .{ .gpa = gpa, .io = io, .pack = &m.pack };
+            var b: named.Builder = .{ .gpa = gpa, .io = io, .pack = &m.pack, .skip_backbone_experts = use_slab, .backbone_layers = m.cfg.layers };
             defer b.deinit();
             var tag_buf: [16]u8 = undefined;
             const tag = try std.fmt.bufPrint(&tag_buf, "L{d}", .{i});
@@ -308,6 +329,9 @@ pub const Model = struct {
         if (m.cfg.tfq6_moe) {
             try m.kernels.loadTfq6Moe(gpa, io, &m.driver, pack_dir, m.cfg.layers, m.cfg.experts, m.cfg.hidden, m.cfg.expert_width, m.cfg.topk);
         }
+        if (use_slab) {
+            m.expert_slab = try expert_slab_mod.Slab.init(gpa, io, &m.driver, pack_dir, &m.pack, &m.pl, &m.cfg, slab_gib.?);
+        }
         tr.step("weights", cuda.usage(false));
         m.aot = try cuda.aot.Set.load(gpa, io, &m.driver, m.ctx.device, try std.fs.path.join(a, &.{ assets, asset_names.aot }));
         try @import("aot_trace.zig").attach(gpa, io, &m.aot, @import("aot_trace.zig").pathFromEnv());
@@ -318,9 +342,49 @@ pub const Model = struct {
         const topp = try @import("sys").environment.read(?f64, "TF_DSV41_EXPERT_TOPP", null);
         // TF_DSV41_R1=1, or the eight separate R1 knobs (the knob reader's r1)
         const r1 = try @import("serve_knobs.zig").r1(&@import("serve_knobs.zig").env);
-        m.f = fwd.Forward.init(gpa, &m.cfg, &m.widths, .{ .world = world, .rank = m.tcfg.rank, .expert_topp = topp, .r1 = r1, .taps = o.drafts, .front_stage = o.front_stage }, &m.runner, comm);
+        m.f = fwd.Forward.init(gpa, &m.cfg, &m.widths, .{ .world = world, .rank = m.tcfg.rank, .expert_topp = topp, .expert_slab = use_slab, .r1 = r1, .taps = o.drafts, .front_stage = o.front_stage }, &m.runner, comm);
+        m.f.expert_slab = m.expert_slab;
         try @import("engine_hooks.zig").open(&m.f); // the forward's later-layer hooks and prefill state
         cuda_stage.configureForward(&m.f, backbone, o);
+        if (m.vision_config != null) {
+            const bias_dir = std.mem.span(std.c.getenv("TF_DSV41_BIAS_VL") orelse return error.MissingBiasVl);
+            try vision.plan(gpa, io, &m.f, &m.driver, &m.weights, bias_dir);
+        }
+        if ((try @import("sys").environment.read(bool, "TF_DSV41_NON_BOS_GUARD", false)) and m.cfg.layers == 40 and m.cfg.experts == 384) {
+            const blk = @import("block.zig");
+            const E: usize = m.cfg.experts;
+            var host_b = try a.alloc(f32, E);
+            var nb_buf: [64]u8 = undefined;
+            var n_masked: usize = 0;
+            for (0..m.cfg.layers) |L_us| {
+                const L: u32 = @intCast(L_us);
+                const mask = blk.nonBosMask(L);
+                if (mask.len == 0) continue;
+                inline for (.{ "bias", "bias_vl" }) |kind| {
+                    const src_name = try std.fmt.bufPrint(&nb_buf, "L{d}.moe.{s}", .{ L, kind });
+                    if (m.weights.get(src_name)) |src_w| {
+                        try m.driver.check(m.driver.api.cuMemcpyDtoH_v2(std.mem.sliceAsBytes(host_b).ptr, src_w.ptr, E * @sizeOf(f32)), "non_bos_guard.dtoh");
+                        for (mask) |e_id| host_b[e_id] = -10000.0;
+                        const bytes = std.mem.sliceAsBytes(host_b);
+                        var sha: [32]u8 = undefined;
+                        std.crypto.hash.sha2.Sha256.hash(bytes, &sha, .{});
+                        const dst_key = try std.fmt.allocPrint(m.weights.gpa, "L{d}.moe.{s}_nb", .{ L, kind });
+                        errdefer m.weights.gpa.free(dst_key);
+                        try m.weights.bufs.ensureUnusedCapacity(m.weights.gpa, 1);
+                        try m.weights.map.ensureUnusedCapacity(m.weights.gpa, 1);
+                        const dbuf = try cuda.DeviceBuffer.fromHost(&m.driver, bytes);
+                        var sh: [4]usize = @splat(1);
+                        sh[0] = E;
+                        m.weights.bufs.appendAssumeCapacity(dbuf);
+                        m.weights.map.putAssumeCapacity(dst_key, .{ .ptr = dbuf.ptr, .len = bytes.len, .kind = .f32, .sha256 = sha, .shape = sh, .rank = 1 });
+                        m.weights.bytes += bytes.len;
+                        if (comptime std.mem.eql(u8, kind, "bias")) n_masked += mask.len;
+                    }
+                }
+            }
+            m.f.opts.non_bos_guard = true;
+            std.log.scoped(.dsv41).info("non-BOS router guard ON (TF_DSV41_NON_BOS_GUARD=1): masked {d} BOS-spine experts across 19 layers for pos>0 (pos==0 untouched)", .{n_masked});
+        }
         // the rope tables cover the limit + a prefill segment (the assets' rope.bin)
         if (try contextEnv()) |c| {
             m.f.opts.limit = c;
@@ -348,20 +412,31 @@ pub const Model = struct {
         }
         try cuda_stage.validateRuntime(o, m.slots, m.f.opts.limit, m.f.kv != null);
         // the buffer plan: every window up to the prefill rows (a verify window is at most a block + 1), DSpark's too
+        const rows_cap = try batch.capFromEnv();
         var buckets: [64]u32 = undefined;
         const nb = @max(o.prefill_rows, m.cfg.dspark_block + 1);
+        if (o.own_prefill and m.f.opts.expert_rows > 64) {
+            m.f.opts.expert_rows = @max(@as(i64, 64), @as(i64, @max(nb, rows_cap)));
+        }
         for (buckets[0..nb], 0..) |*b, i| b.* = @intCast(i + 1);
         var bp = try m.f.plan(buckets[0..nb]);
         // the pass ingests a prompt's prefilled tail in one call (the drafter's window) with the own prefill
         const ingest_rows: u32 = if (o.own_prefill) @max(nb, m.cfg.window) else nb;
-        if (o.drafts) try dspark_gpu.GpuPass.plan(m.f.arena.allocator(), &m.f, &bp, ingest_rows);
-        if (o.own_prefill) try m.f.planPrefill(&bp, @intCast(m.f.opts.prefill_rows));
-        const rows_cap = try batch.capFromEnv();
+        {
+            var plan_arena = std.heap.ArenaAllocator.init(gpa);
+            defer plan_arena.deinit();
+            if (o.drafts) try dspark_gpu.GpuPass.plan(plan_arena.allocator(), &m.f, &bp, ingest_rows);
+        }
+        try @import("boot_plan.zig").prefill(&m.f, &bp, o.own_prefill);
         if (m.slots > 1) try batch.Batch.plan(&m.f, &bp, m.slots, rows_cap);
         // TF_DSV41_SLOT_DRAFTS=1: DSpark over every live slot (off: drafts are refused with several slots)
         const slot_drafts = o.drafts and m.slots > 1 and (try dspark_rows.enabled());
         const group = if (slot_drafts) try dspark_rows.groupFromEnv(m.cfg.dspark_block) else 1;
-        if (slot_drafts) try dspark_slots.SlotPass.plan(m.f.arena.allocator(), &m.f, &bp, m.slots, group);
+        {
+            var plan_arena = std.heap.ArenaAllocator.init(gpa);
+            defer plan_arena.deinit();
+            if (slot_drafts) try dspark_slots.SlotPass.plan(plan_arena.allocator(), &m.f, &bp, m.slots, group);
+        }
         if (m.f.kv) |k| try k.bind(&m.runner, &bp);
         // TF_DSV41_STREAM_LAZY: the stream top-k's scratch out of the plan, allocated by the prompts that stream
         if ((try longpf.lazyEnv())) if (bp.sizes.fetchOrderedRemove(longpf.lazy_role)) |kv| {
@@ -375,9 +450,20 @@ pub const Model = struct {
             _ = try forms_inplace.bind(gpa, &m.runner, &m.weights, if (ws.*) |*w| &.{ &bp, w } else &.{&bp});
         }
         tr.plan(bp.totals());
+        const rope_want: usize = @intCast(m.f.opts.rope_rows * 64 * 4);
+        if ((try paged_rope_mod.enabled()) and m.f.opts.rope_rows > 65536) {
+            const rope_path = try std.fs.path.join(a, &.{ assets, asset_names.rope });
+            const pr = try paged_rope_mod.PagedRope.init(gpa, &m.driver, m.ctx.device, rope_path, rope_want, try paged_rope_mod.poolMibEnv());
+            errdefer pr.deinit();
+            try m.runner.external("s.rope.main", pr.mainAddr());
+            try m.runner.external("s.rope.comp", pr.compAddr());
+            m.paged_rope = pr;
+            m.f.paged_rope = pr;
+        }
+        m.runner.carve = m.carve;
         try m.runner.bind(&bp);
         tr.step("buffer plan", cuda.usage(false));
-        const src: forms.Source = .{ .d = &m.driver, .weights = &m.weights, .plan = &m.pl };
+        const src: forms.Source = .{ .d = &m.driver, .weights = &m.weights, .plan = &m.pl, .expert_slab = m.expert_slab };
         for (bp.sizes.keys()) |role| {
             if (buffers.scopeOf(role) != .persistent) continue;
             var ra = std.heap.ArenaAllocator.init(gpa);
@@ -385,12 +471,16 @@ pub const Model = struct {
             const bytes = (try forms.build(ra.allocator(), &src, role)) orelse continue;
             try m.f.upload(m.runner.addressOf(role).?, bytes);
         }
+        if (m.expert_slab) |sl| try sl.bindDecodeTpTables(&m.runner);
         tr.step("forms", cuda.usage(false));
         // TF_DSV41_L2PF: the prefetch tables from the bound weights and forms (the expert tables above), every rank
         m.l2pf = try l2pf_mod.install(gpa, &m.f, &m.weights);
         // no size cap: a 1M limit + 2,048 rows is 538 MB
-        const want: usize = @intCast(m.f.opts.rope_rows * 64 * 4);
-        try cuda_stage.uploadRope(gpa, io, a, assets, asset_names.rope, want, &m.runner, &m.f, &m.driver);
+        if (m.paged_rope == null) {
+            try cuda_stage.uploadRope(gpa, io, a, assets, asset_names.rope, rope_want, &m.runner, &m.f, &m.driver);
+        }
+        // release the 64 MiB pinned boot upload stage now that forms and RoPE are uploaded
+        try m.f.uploads.close();
         tr.step("l2pf and rope", cuda.usage(false));
         const ehb = try cwd.readFileAllocOptions(io, try std.fs.path.join(a, &.{ assets, asset_names.token_map }), a, .limited(1 << 26), .@"4", null);
         m.host = try eh.Host.load(ehb, m.cfg.engram_heads, m.cfg.engram_pad, m.cfg.engram_vocab, &m.lbuf);
@@ -438,6 +528,7 @@ pub const Model = struct {
         m.gt.sampler = m.sampler;
         m.grammar = if (!cuda_stage.isStaged(o)) try gg.Masks.init(gpa, &m.f) else null;
         m.gt.grammar = m.grammar;
+        if (m.vision_config) |v| try vision.tower(gpa, io, &m.f, &m.pack, &m.driver, m.tcfg.rank, v.shape);
         try m.driver.synchronize();
         tr.step("end", cuda.usage(false));
         tr.trim();
@@ -516,17 +607,28 @@ pub const Model = struct {
         if (m.slot_set) |ss| ss.deinit();
         if (m.pass) |p| p.deinit();
         if (m.sampler) |x| x.deinit();
+        vision.closeAfterDrain(&m.f);
         if (m.grammar) |x| x.deinit();
         if (m.sessions) |x| x.deinitAfterDrain();
         if (m.f.kv) |k| k.deinitAfterDrain();
-        if (m.carve) |c| kvs.closeCarveout(gpa, c); // the pool gave its spans back above
         m.f.deinitAfterDrain();
+        if (m.expert_slab) |sl| {
+            m.f.expert_slab = null;
+            sl.deinit();
+            m.expert_slab = null;
+        }
         if (m.l2pf) |p| {
             m.runner.l2pf = null;
             p.deinit();
             gpa.destroy(p);
         }
         m.runner.deinit();
+        if (m.paged_rope) |pr| {
+            m.f.paged_rope = null;
+            pr.deinit();
+            m.paged_rope = null;
+        }
+        if (m.carve) |c| kvs.closeCarveout(gpa, c); // both pool and runner gave their spans back above
         m.aot.deinit();
         m.pl.deinit();
         m.pack.deinit();

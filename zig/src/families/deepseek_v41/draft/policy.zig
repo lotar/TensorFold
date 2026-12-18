@@ -88,7 +88,8 @@ pub const Policy = struct {
             }
             const main = @min(st.?.n, w.rows - 1);
             const conf = try arena.dupe(f64, st.?.conf[0..main]);
-            try asks.append(arena, .{ .slot = st.?.slot, .conf = conf, .most = main, .first = st.?.held[0], .position = st.?.start, .sampled = streamSampled(w.stream.sampling) });
+            const margin = try arena.dupe(f64, st.?.margin[0..main]);
+            try asks.append(arena, .{ .slot = st.?.slot, .conf = conf, .margin = margin, .most = main, .first = st.?.held[0], .position = st.?.start, .sampled = streamSampled(w.stream.sampling) });
             try at.append(arena, i);
         }
         if (p.depth.set.plain_streams > 0 and windows.len >= p.depth.set.plain_streams) {

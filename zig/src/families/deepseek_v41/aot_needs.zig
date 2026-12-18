@@ -192,6 +192,7 @@ pub const Served = struct {
         o.pf_overlap_site = o.pf_overlap > 0 and try knobs.pfOverlapSite(&knobs.env); // the site pieces' `_finish_k`
         o.stream_rb = try knobs.streamRb(&knobs.env); // TF_DSV41_STREAM_RB: the twin's variants
         o.index_bound = try knobs.indexBound(&knobs.env); // TF_DSV41_INDEX_BOUND: `_scores_b` / `_dtopk_b` variants
+        o.short_idx_skip = try knobs.shortIdxSkip(&knobs.env); // TF_DSV41_SHORT_IDX_SKIP: visible-prefix iota_vis
         o.mhc_site_rows = try knobs.mhcSiteRows(&knobs.env); // the site pieces' `_finish_k` rows
         if (o.pf_overlap > 0) o.branches = (try @import("branches.zig").settings()).on;
         if (try knobs.indexBudget(&knobs.env)) |b| o.index_budget = b;
@@ -560,6 +561,12 @@ pub fn main(gpa: std.mem.Allocator, io: std.Io, sigs_path: []const u8, out_path:
     const a = arena.allocator();
     var w: block.Widths = .{};
     try check.parseDense(a, &w, @embedFile("fixtures/dense-k2.txt"));
+    // TP=1 holds all 8 wo_a groups (fixtures/dense-k2.txt only lists 0..3 from TP=2)
+    for (0..43) |L| {
+        if (w.dense.get(try std.fmt.allocPrint(a, "L{d}.attn.wo_a.0", .{L}))) |k2| {
+            for (4..8) |g| try w.dense.put(a, try std.fmt.allocPrint(a, "L{d}.attn.wo_a.{d}", .{ L, g }), k2);
+        }
+    }
     try check.parseExperts(a, &w, @embedFile("fixtures/expert-k2.txt"));
     const cfg: Config = .{};
     // a prefill segment's x3gm instances (per-layer K2 sets): CUDA launches, no Triton variant depends on them

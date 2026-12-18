@@ -152,6 +152,24 @@ pub const Weight = struct {
 /// A weight's launch: the family's fixed (sk, wk) when given, else plan()'s; either is the shape's alone.
 pub fn planOf(w: Weight) struct { sk: u32, wk: u32 } {
     if (w.sk != 0) return .{ .sk = w.sk, .wk = w.wk };
+    if (w.codebook == .mul1 and (w.halves == 10 or w.halves == 12 or w.halves == 16)) {
+        // GB10 (48 SMs): 128-block target keeps NB=32 at sk=4; 4 warps on all NB>=64;
+        // sk=4, wk=4 on NB=16 K=4096 halves z traffic vs sk=8 while saturating all 48 SMs.
+        var p = plan(w.k, w.n, 128, 8);
+        const nb = w.n / 128;
+        if (nb >= wide_blocks) {
+            p.wk = 4;
+        } else if (nb == 40 and w.k >= 10240) {
+            // Ripple down_proj (k=40960,n=5120) & o_proj (k=10240,n=5120): sk=4 saturates all 48 SMs on 16-row verify windows.
+            const sk2 = if (platform.c.getenv("TF_EXL3_NB40_SK2")) |v| v[0] == '1' else false;
+            p.sk = if (sk2) 2 else 4;
+            p.wk = 4;
+        } else if (nb == 16 and w.k == 4096) {
+            p.sk = 4;
+            p.wk = 4;
+        }
+        return .{ .sk = p.sk, .wk = p.wk };
+    }
     const p = plan(w.k, w.n, 192, 8);
     return .{ .sk = p.sk, .wk = p.wk };
 }
@@ -172,6 +190,10 @@ pub const Linear = struct {
     mpg: [mpg_variants.len]Function = undefined,
     group: [2]Function = undefined, // tf_exl3_group_8_2_{4,8}: projection groups of 4-bit mul1 layers
     rot_group: Function = undefined,
+    rot_in_fp8: Function = undefined,
+    rot_group_fp8: Function = undefined,
+    silu_clamp_rot_in_fp8: Function = undefined,
+    silu_clamp_rot_in: Function = undefined,
     wc: [wc_variants.len]Function = undefined,
     /// 17-128 rows of 4- and 6-bit mul1 layers on linear_wc (false: the mid-M kernels; the same bits either way).
     use_wc: bool = true,
@@ -183,6 +205,7 @@ pub const Linear = struct {
     min_rows: usize = 17,
 
     pub fn load(d: *const Driver) !Linear {
+        @setEvalBranchQuota(60000);
         if (!kernels.available) return error.BuiltWithoutKernels;
         var l: Linear = .{ .mod = try Module.load(d, kernels.exl3_linear), .fns = undefined, .rot_in = undefined };
         errdefer l.mod.unload();
@@ -199,6 +222,10 @@ pub const Linear = struct {
         }
         l.group = .{ try l.mod.function("tf_exl3_group_8_2_4"), try l.mod.function("tf_exl3_group_8_2_8") };
         l.rot_group = try l.mod.function("tf_exl3_rot_group");
+        l.rot_in_fp8 = try l.mod.function("tf_exl3_rot_in_fp8");
+        l.rot_group_fp8 = try l.mod.function("tf_exl3_rot_group_fp8");
+        l.silu_clamp_rot_in_fp8 = try l.mod.function("tf_exl3_silu_clamp_rot_in_fp8");
+        l.silu_clamp_rot_in = try l.mod.function("tf_exl3_silu_clamp_rot_in");
         l.pdl = dependentLaunches(d); // sm_90 and newer; the kernels' waits compile to nothing below
         if (platform.c.getenv("TF_EXL3_PDL")) |v| l.pdl = !std.mem.eql(u8, std.mem.span(v), "0");
         return l;
@@ -208,10 +235,15 @@ pub const Linear = struct {
         l.mod.unload();
     }
 
-    /// Shared bytes one call needs: WK * min(m, 8) * 128 floats of warp sums, at most 32 KB.
+    /// Shared bytes one call needs: WK * min(m, 8) * 128 floats of warp sums, or per-warp weight staging for vectorized 5/6-bit mul1.
     pub fn sharedBytes(w: Weight, m: usize) u32 {
         const p = planOf(w);
-        return @intCast(p.wk * @min(m, 8) * 128 * 4);
+        const red = p.wk * @min(m, 8) * 128 * 4;
+        if (w.codebook == .mul1 and (w.halves == 10 or w.halves == 12 or w.halves == 16)) {
+            const wsh = p.wk * 8 * 4 * w.halves * 4;
+            return @intCast(@max(red, wsh));
+        }
+        return @intCast(red);
     }
 
     /// Split partials one call needs (fp32 [sk, m, n]) when the plan splits K, else 0.
@@ -227,6 +259,10 @@ pub const Linear = struct {
 
     /// y [m, n] = x [m, k] through the weight; `xh` is fp16 [m, k] scratch, `z` the split partials, `counters` zeroed.
     pub fn matmul(l: *const Linear, s: Stream, w: Weight, x: u64, x_dtype: DType, m: usize, y: u64, y_dtype: DType, xh: u64, z: u64, counters: u64) !void {
+        return l.matmulStrided(s, w, x, x_dtype, m, y, y_dtype, 0, xh, z, counters);
+    }
+
+    pub fn matmulStrided(l: *const Linear, s: Stream, w: Weight, x: u64, x_dtype: DType, m: usize, y: u64, y_dtype: DType, o_stride: usize, xh: u64, z: u64, counters: u64) !void {
         // Shapes the loader admits (linear.py's k % 128 and n % 128, 1..128 rows) are returned errors here too.
         if (m < 1 or m > 128) return error.Exl3Shape;
         if (w.k % 128 != 0 or w.n % 128 != 0) return error.Exl3Shape;
@@ -264,6 +300,7 @@ pub const Linear = struct {
         args.add(@as(i32, @intCast(p.sk)));
         args.add(@as(i32, @intCast(m)));
         args.add(@as(i32, @intCast(w.k)));
+        args.add(@as(i32, @intCast(o_stride)));
         switch (how) {
             .wc => |wi| {
                 const v = wc_variants[wi];
@@ -296,7 +333,7 @@ pub const Linear = struct {
     pub fn matmulGroup(l: *const Linear, s: Stream, ws: []const Weight, x: u64, x_dtype: DType, m: usize, ys: []const u64, y_dtype: DType, xh: u64, z: u64, counters: u64) !void {
         if (!groupable(ws, m) or ys.len != ws.len) return error.Exl3Group;
         const k = ws[0].k;
-        var rot: RotGroupC = .{ .x = x, .suh = @splat(0), .xh = @splat(0), .x_dtype = @backingInt(x_dtype), .m = @intCast(m), .k = @intCast(k) };
+        var rot: RotGroupC = .{ .x = x, .suh = @splat(0), .xh = @splat(0), .x_dtype = @backingInt(x_dtype), .m = @intCast(m), .k = @intCast(k), .count = @intCast(ws.len) };
         var g: GroupArgsC = .{ .l = undefined, .ends = @splat(0) };
         var zat = z;
         var cat = counters;
@@ -315,11 +352,272 @@ pub const Linear = struct {
         for (ws.len..3) |i| g.ends[i] = end;
         var ra: launch_.Args = .{};
         ra.add(rot);
-        try launch_.launch(l.rot_group, .{ .grid = .{ .x = @intCast((k / 128 + 3) / 4), .y = @intCast(m), .z = @intCast(ws.len) }, .block = .{ .x = 128, .y = 1, .z = 1 }, .pdl = l.pdl }, s, &ra);
+        try launch_.launch(l.rot_group, .{ .grid = .{ .x = @intCast((k / 128 + 3) / 4), .y = @intCast(m), .z = 1 }, .block = .{ .x = 128, .y = 1, .z = 1 }, .pdl = l.pdl }, s, &ra);
         var ga: launch_.Args = .{};
         ga.add(g);
         const wk = planOf(ws[0]).wk;
         try launch_.launch(l.group[if (wk == 4) 0 else 1], .{ .grid = .{ .x = @intCast(end), .y = 1, .z = 1 }, .block = .{ .x = wk * 32, .y = 1, .z = 1 }, .shared = sharedBytes(ws[0], m), .pdl = l.pdl }, s, &ga);
+    }
+
+    /// Launch exl3_linear/wc/mpg using already-rotated `xh` (e.g. after `rotGroup`).
+    pub fn matmulPreRotStrided(l: *const Linear, s: Stream, w: Weight, m: usize, y: u64, y_dtype: DType, o_stride: usize, xh: u64, z: u64, counters: u64) !void {
+        if (m < 1 or m > 128) return error.Exl3Shape;
+        if (w.k % 128 != 0 or w.n % 128 != 0) return error.Exl3Shape;
+        const p = planOf(w);
+        if ((w.k / 16) % (p.sk * p.wk) != 0) return error.Exl3Shape;
+        const how = pick(w, m, l.midm, l.use_wc, l.min_rows) orelse return error.UnsupportedExl3Width;
+        if (p.sk > 1 and z == 0) return error.Exl3Scratch;
+
+        var args: launch_.Args = .{};
+        args.add(xh);
+        args.add(w.trellis);
+        args.add(@as(i64, @intCast(w.stride_k)));
+        args.add(@as(i64, @intCast(w.stride_nb)));
+        args.add(w.svh);
+        args.add(w.bias);
+        args.add(y);
+        args.add(if (p.sk > 1) z else @as(u64, 0));
+        args.add(counters);
+        args.add(@as(i32, @backingInt(y_dtype)));
+        args.add(@as(i32, @intCast(w.n)));
+        args.add(@as(i32, @intCast(p.sk)));
+        args.add(@as(i32, @intCast(m)));
+        args.add(@as(i32, @intCast(w.k)));
+        args.add(@as(i32, @intCast(o_stride)));
+        switch (how) {
+            .wc => |wi| {
+                const v = wc_variants[wi];
+                args.add(@as(i32, @intCast(p.wk)));
+                const rg = 16 * v.mt;
+                try launch_.launch(l.wc[wi], .{
+                    .grid = .{ .x = @intCast(w.n / 128 * ((m + rg - 1) / rg)), .y = if (v.fold) 1 else p.sk, .z = 1 },
+                    .block = .{ .x = 256, .y = 1, .z = 1 },
+                    .shared = wcShared(v),
+                }, s, &args);
+            },
+            .mpg => |mi| {
+                const rg = 16 * mpg_variants[mi].p;
+                try launch_.launch(l.mpg[mi], .{
+                    .grid = .{ .x = @intCast(w.n / 128 * ((m + rg - 1) / rg)), .y = p.sk, .z = 1 },
+                    .block = .{ .x = @intCast(p.wk * 32), .y = 1, .z = 1 },
+                    .shared = sharedBytes(w, m),
+                }, s, &args);
+            },
+            .linear => |idx| try launch_.launch(l.fns[idx], .{
+                .grid = .{ .x = @intCast(w.n / 128 * p.sk), .y = 1, .z = 1 },
+                .block = .{ .x = @intCast(p.wk * 32), .y = 1, .z = 1 },
+                .shared = sharedBytes(w, m),
+                .pdl = l.pdl,
+            }, s, &args),
+        }
+    }
+
+    /// Single-pass FP16 rotation for 2 or 3 weights sharing `x`: slot `j` at `xh + j*m*k*2`.
+    pub fn rotGroup(l: *const Linear, s: Stream, ws: []const Weight, x: u64, x_dtype: DType, m: usize, xh: u64) !void {
+        if (ws.len < 2 or ws.len > 3 or m == 0 or xh == 0) return error.Exl3Shape;
+        const k = ws[0].k;
+        if ((k & 127) != 0) return error.Exl3Shape;
+        var rot: RotGroupC = .{ .x = x, .suh = @splat(0), .xh = @splat(0), .x_dtype = @backingInt(x_dtype), .m = @intCast(m), .k = @intCast(k), .count = @intCast(ws.len) };
+        for (ws, 0..) |w, i| {
+            if (w.k != k) return error.Exl3Shape;
+            rot.suh[i] = w.suh;
+            rot.xh[i] = xh + i * m * k * 2;
+        }
+        var ra: launch_.Args = .{};
+        ra.add(rot);
+        try launch_.launch(l.rot_group, .{ .grid = .{ .x = @intCast((k / 128 + 3) / 4), .y = @intCast(m), .z = 1 }, .block = .{ .x = 128, .y = 1, .z = 1 }, .pdl = l.pdl }, s, &ra);
+    }
+
+    /// Single-pass FP8 rotation for 2 or 3 weights sharing `x` (K <= 16384): slot `j` at `xh + j*m*k*2` holds `x8` + aligned `xsc`.
+    pub fn rotGroupFp8(l: *const Linear, s: Stream, ws: []const Weight, x: u64, x_dtype: DType, m: usize, xh: u64) !void {
+        if (ws.len < 2 or ws.len > 3 or m == 0 or xh == 0) return error.Exl3Shape;
+        const k = ws[0].k;
+        if (k > 16384 or (k & 127) != 0) return error.Exl3Shape;
+        const sc_off: usize = ((m * k + 255) / 256) * 256;
+        var rot: RotGroupFp8C = .{ .x = x, .suh = @splat(0), .x8 = @splat(0), .xsc = @splat(0), .x_dtype = @backingInt(x_dtype), .m = @intCast(m), .k = @intCast(k), .count = @intCast(ws.len) };
+        for (ws, 0..) |w, i| {
+            if (w.k != k) return error.Exl3Shape;
+            const slot = xh + i * m * k * 2;
+            rot.suh[i] = w.suh;
+            rot.x8[i] = slot;
+            rot.xsc[i] = slot + sc_off;
+        }
+        const threads: u32 = if (k > 8192) 512 else 256;
+        var ra: launch_.Args = .{};
+        ra.add(rot);
+        try launch_.launch(l.rot_group_fp8, .{ .grid = .{ .x = @intCast(m), .y = 1, .z = 1 }, .block = .{ .x = threads, .y = 1, .z = 1 }, .pdl = l.pdl }, s, &ra);
+    }
+};
+
+var pfdense_fp8_tc_mode: std.atomic.Value(u8) = .init(0); // 0=unchecked, 1=off, 2=on
+pub fn pfdenseFp8TcOn() bool {
+    const v = pfdense_fp8_tc_mode.load(.monotonic);
+    if (v != 0) return v == 2;
+    const raw = platform.c.getenv("TF_PFDENSE_FP8_TC") orelse platform.c.getenv("TF_GLM_PFDENSE_FP8_TC");
+    const mode: u8 = if (raw) |s| (if (s[0] == '0') 1 else 2) else 2;
+    pfdense_fp8_tc_mode.store(mode, .monotonic);
+    return mode == 2;
+}
+
+/// Prefill dense EXL3 GEMM (4x2 BF16 + sm_121 QMMA.16832 FP8 Tensor Core) for 5-bit (k2=10) and 6-bit (k2=12) mul1.
+pub const Pfdense = struct {
+    mod_k10: Module,
+    mod_k12: Module,
+    fn_k10: Function,
+    fn_k12: Function,
+    fn_fp8_k10: Function,
+    fn_fp8_k12: Function,
+
+    const ArgsC = extern struct {
+        xh: u64,
+        t: u64,
+        stride_k: i64,
+        stride_nb: i64,
+        svh: u64,
+        bias: u64,
+        out: u64,
+        o_stride: i64,
+        m: c_int,
+        k: c_int,
+        n: c_int,
+        group: c_int,
+        out_type: c_int,
+    };
+
+    pub fn load(d: *const Driver) !Pfdense {
+        if (!kernels.available) return error.BuiltWithoutKernels;
+        var mod_k10 = try Module.load(d, kernels.exl3_pfdense_k10);
+        errdefer mod_k10.unload();
+        var mod_k12 = try Module.load(d, kernels.exl3_pfdense_k12);
+        errdefer mod_k12.unload();
+        const fn_k10 = try mod_k10.function("_ZN9dsv41_pfd10pfd_kernelILi10ELb0ENS_3CfgILi128ELi4ELi2ELi2ELi2EEEEEvNS_4ArgsE");
+        const fn_k12 = try mod_k12.function("_ZN9dsv41_pfd10pfd_kernelILi12ELb0ENS_3CfgILi128ELi4ELi2ELi2ELi2EEEEEvNS_4ArgsE");
+        const fn_fp8_k10 = try mod_k10.function("tf_exl3_pfd_fp8_k10");
+        const fn_fp8_k12 = try mod_k12.function("tf_exl3_pfd_fp8_k12");
+        try fn_fp8_k10.allowDynamicShared(43008);
+        try fn_fp8_k12.allowDynamicShared(45056);
+        return .{ .mod_k10 = mod_k10, .mod_k12 = mod_k12, .fn_k10 = fn_k10, .fn_k12 = fn_k12, .fn_fp8_k10 = fn_fp8_k10, .fn_fp8_k12 = fn_fp8_k12 };
+    }
+
+    pub fn unload(p: *Pfdense) void {
+        p.mod_k10.unload();
+        p.mod_k12.unload();
+    }
+
+    pub fn supports(w: Weight) bool {
+        return w.codebook == .mul1 and (w.halves == 10 or w.halves == 12) and w.k % 128 == 0 and w.n % 128 == 0 and w.sk == 0;
+    }
+
+    pub fn supportsFp8(w: Weight) bool {
+        return supports(w) and pfdenseFp8TcOn();
+    }
+
+    pub fn matmulPreRot(p: *const Pfdense, s: Stream, w: Weight, m: usize, y: u64, y_dtype: DType, o_stride: usize, xh: u64, pdl: bool) !void {
+        return p.launchPreRot(s, w, m, y, @backingInt(y_dtype), o_stride, xh, pdl);
+    }
+
+    pub fn matmulPreRotFp8(p: *const Pfdense, s: Stream, w: Weight, m: usize, y: u64, y_dtype: DType, o_stride: usize, xh: u64, pdl: bool) !void {
+        const sc_off: usize = ((m * w.k + 255) / 256) * 256;
+        return p.launchPreRotFp8(s, w, m, y, @backingInt(y_dtype), o_stride, xh, xh + sc_off, pdl);
+    }
+
+    pub fn matmul(p: *const Pfdense, lin: *const Linear, s: Stream, w: Weight, x: u64, x_dtype: DType, m: usize, y: u64, y_dtype: DType, o_stride: usize, xh: u64) !void {
+        if (!supports(w) or m == 0 or xh == 0) return error.Exl3Shape;
+        if (pfdenseFp8TcOn()) {
+            const sc_off: usize = ((m * w.k + 255) / 256) * 256;
+            const xsc = xh + sc_off;
+            const threads: u32 = if (w.k > 8192) 512 else 256;
+            var r: launch_.Args = .{};
+            r.add(RotInFp8C{
+                .x = x,
+                .suh = w.suh,
+                .x8 = xh,
+                .xsc = xsc,
+                .x_dtype = @backingInt(x_dtype),
+                .m = @intCast(m),
+                .k = @intCast(w.k),
+            });
+            try launch_.launch(lin.rot_in_fp8, .{
+                .grid = .{ .x = @intCast(m), .y = 1, .z = 1 },
+                .block = .{ .x = threads, .y = 1, .z = 1 },
+                .shared = 0,
+                .pdl = lin.pdl,
+            }, s, &r);
+            return p.launchPreRotFp8(s, w, m, y, @backingInt(y_dtype), o_stride, xh, xsc, lin.pdl);
+        }
+        var r: launch_.Args = .{};
+        r.add(x);
+        r.add(w.suh);
+        r.add(xh);
+        r.add(@as(i32, @backingInt(x_dtype)));
+        r.add(@as(i32, @intCast(m)));
+        r.add(@as(i32, @intCast(w.k)));
+        try launch_.launch(lin.rot_in, .{
+            .grid = .{ .x = @intCast((w.k / 128 + 3) / 4), .y = @intCast(m), .z = 1 },
+            .block = .{ .x = 128, .y = 1, .z = 1 },
+            .shared = 0,
+            .pdl = lin.pdl,
+        }, s, &r);
+        return p.launchPreRot(s, w, m, y, @backingInt(y_dtype), o_stride, xh, lin.pdl);
+    }
+
+    fn launchPreRotFp8(p: *const Pfdense, s: Stream, w: Weight, m: usize, y: u64, out_type: c_int, o_stride: usize, x8: u64, xsc: u64, pdl: bool) !void {
+        if (!supports(w) or m == 0 or x8 == 0 or xsc == 0) return error.Exl3Shape;
+        const fn_k = if (w.halves == 10) p.fn_fp8_k10 else p.fn_fp8_k12;
+        const smem: u32 = if (w.halves == 10) 43008 else 45056;
+        const group: c_int = if (w.n >= 4096 and m >= 1024) 16 else if (w.n >= 16384) 8 else if (w.n >= 4096) 4 else 1;
+        var args: launch_.Args = .{};
+        args.add(ArgsC{
+            .xh = x8,
+            .t = w.trellis,
+            .stride_k = @intCast(w.stride_k),
+            .stride_nb = @intCast(w.stride_nb),
+            .svh = w.svh,
+            .bias = w.bias,
+            .out = y,
+            .o_stride = @intCast(o_stride),
+            .m = @intCast(m),
+            .k = @intCast(w.k),
+            .n = @intCast(w.n),
+            .group = group,
+            .out_type = out_type,
+        });
+        args.add(xsc);
+        try launch_.launch(fn_k, .{
+            .grid = .{ .x = @intCast(((m + 127) / 128) * (w.n >> 7)), .y = 1, .z = 1 },
+            .block = .{ .x = 256, .y = 1, .z = 1 },
+            .shared = smem,
+            .pdl = pdl,
+        }, s, &args);
+    }
+
+    fn launchPreRot(p: *const Pfdense, s: Stream, w: Weight, m: usize, y: u64, out_type: c_int, o_stride: usize, xh: u64, pdl: bool) !void {
+        if (!supports(w) or m == 0 or xh == 0) return error.Exl3Shape;
+        const fn_k = if (w.halves == 10) p.fn_k10 else p.fn_k12;
+        const smem: u32 = if (w.halves == 10) 37888 else 38912;
+        const group: c_int = if (w.n >= 4096 and m >= 1024) 16 else if (w.n >= 16384) 8 else if (w.n >= 4096) 4 else 1;
+        var args: launch_.Args = .{};
+        args.add(ArgsC{
+            .xh = xh,
+            .t = w.trellis,
+            .stride_k = @intCast(w.stride_k),
+            .stride_nb = @intCast(w.stride_nb),
+            .svh = w.svh,
+            .bias = w.bias,
+            .out = y,
+            .o_stride = @intCast(o_stride),
+            .m = @intCast(m),
+            .k = @intCast(w.k),
+            .n = @intCast(w.n),
+            .group = group,
+            .out_type = out_type,
+        });
+        try launch_.launch(fn_k, .{
+            .grid = .{ .x = @intCast(((m + 127) / 128) * (w.n >> 7)), .y = 1, .z = 1 },
+            .block = .{ .x = 256, .y = 1, .z = 1 },
+            .shared = smem,
+            .pdl = pdl,
+        }, s, &args);
     }
 };
 
@@ -336,15 +634,20 @@ pub fn groupable(ws: []const Weight, m: usize) bool {
 }
 
 /// linear.cu's LinearArgs, GroupArgs and RotGroupArgs as the kernels read them.
-const LinearArgsC = extern struct { xh: u64, t: u64, stride_k: i64, stride_nb: i64, svh: u64, bias: u64, y: u64, z: u64, counters: u64, y_dtype: i32, n: i32, sk: i32, m: i32, k: i32 };
+const LinearArgsC = extern struct { xh: u64, t: u64, stride_k: i64, stride_nb: i64, svh: u64, bias: u64, y: u64, z: u64, counters: u64, y_dtype: i32, n: i32, sk: i32, m: i32, k: i32, o_stride: i32 = 0 };
 const GroupArgsC = extern struct { l: [3]LinearArgsC, ends: [3]i32 };
-const RotGroupC = extern struct { x: u64, suh: [3]u64, xh: [3]u64, x_dtype: i32, m: i32, k: i32 };
+const RotGroupC = extern struct { x: u64, suh: [3]u64, xh: [3]u64, x_dtype: i32, m: i32, k: i32, count: i32 };
+const RotInFp8C = extern struct { x: u64, suh: u64, x8: u64, xsc: u64, x_dtype: i32, m: i32, k: i32 };
+const RotGroupFp8C = extern struct { x: u64, suh: [3]u64, x8: [3]u64, xsc: [3]u64, x_dtype: i32, m: i32, k: i32, count: i32 };
+const SiluClampRotInFp8C = extern struct { gu: u64, suh: u64, tmp: u64, x8: u64, xsc: u64, limit: f32, m: i32, k: i32 };
+const SiluClampRotInC = extern struct { gu: u64, suh: u64, xh: u64, limit: f32, m: i32, k: i32 };
 
 /// The loaded kernels plus the scratch one stream's dense calls share; prompt rows run in 128-row blocks (forward.py).
 pub const Dense = struct {
     d: *const Driver,
     lin: Linear,
-    xh: ?memory.DeviceBuffer = null, // the rotated inputs, 128 rows of the widest layer at most
+    pfd: ?Pfdense = null,
+    xh: ?memory.DeviceBuffer = null, // the rotated inputs, sized for prompt chunks or decode groups
     z: ?memory.DeviceBuffer = null, // the split partials, 128 rows at most
     candidate_mod: ?Module = null,
     candidate_k: ?candidate.Kernels = null,
@@ -352,10 +655,15 @@ pub const Dense = struct {
     counters: ?memory.DeviceBuffer = null, // per pass and block: zeroed on the calls' stream, reset by the kernel
 
     pub fn load(d: *const Driver) !Dense {
-        return .{ .d = d, .lin = try Linear.load(d) };
+        var lin = try Linear.load(d);
+        errdefer lin.unload();
+        const pfd = Pfdense.load(d) catch null;
+        return .{ .d = d, .lin = lin, .pfd = pfd };
     }
 
     pub fn unload(de: *Dense) void {
+        if (de.pfd) |*p| p.unload();
+        de.pfd = null;
         if (de.candidate_k) |*k| k.deinit();
         if (de.candidate_mod) |*m| m.unload();
         de.lin.unload();
@@ -410,16 +718,144 @@ pub const Dense = struct {
         };
     }
 
+    /// Grow `xh` scratch for whole-chunk prompt Pfdense (or grouped rotations) up to `max_rows`.
+    pub fn reserveXh(de: *Dense, bytes: usize) !void {
+        _ = try de.scratch(&de.xh, bytes);
+    }
+
     /// Decode rows: one call (the kernel takes 1..128), any count above in 128-row blocks.
     pub fn decode(de: *Dense, s: Stream, w: Weight, x: u64, x_dtype: DType, rows: usize, y: u64, y_dtype: DType) !void {
         if (de.implementation == .tiles) return de.tiles(s, w, x, x_dtype, rows, y, y_dtype, false);
-        return de.blocks(s, w, x, x_dtype, rows, y, y_dtype);
+        return de.blocksStrided(s, w, x, x_dtype, rows, y, y_dtype, 0);
     }
 
-    /// Prompt rows: 128-row blocks of `matmul`, so a row's bits never depend on where its chunk starts.
+    /// Fused decode silu_clamp + rot_in + exl3_linear for down_proj (eliminates standalone siluClamp + b.act traffic).
+    pub fn decodeSiluClampDown(de: *Dense, s: Stream, w: Weight, gu: u64, rows: usize, y: u64, limit: f32) !bool {
+        if (rows == 0 or rows > 128 or de.implementation == .tiles) return false;
+        const p = planOf(w);
+        const xh = try de.scratch(&de.xh, rows * w.k * 2);
+        const z: u64 = if (p.sk > 1) try de.scratch(&de.z, Linear.zBytes(w, 128)) else 0;
+        const counters = try de.grownCounters(s, Linear.counterBytes(w));
+        var r: launch_.Args = .{};
+        r.add(SiluClampRotInC{
+            .gu = gu,
+            .suh = w.suh,
+            .xh = xh,
+            .limit = limit,
+            .m = @intCast(rows),
+            .k = @intCast(w.k),
+        });
+        try launch_.launch(de.lin.silu_clamp_rot_in, .{
+            .grid = .{ .x = @intCast((w.k / 128 + 3) / 4), .y = @intCast(rows), .z = 1 },
+            .block = .{ .x = 128, .y = 1, .z = 1 },
+            .shared = 0,
+            .pdl = de.lin.pdl,
+        }, s, &r);
+        try de.lin.matmulPreRotStrided(s, w, rows, y, .bf16, 0, xh, z, counters);
+        return true;
+    }
+
+    /// Decode rows writing with explicit output row stride `o_stride` (elements; 0 -> w.n).
+    pub fn decodeStrided(de: *Dense, s: Stream, w: Weight, x: u64, x_dtype: DType, rows: usize, y: u64, y_dtype: DType, o_stride: usize) !void {
+        if (o_stride == 0 and de.implementation == .tiles) return de.tiles(s, w, x, x_dtype, rows, y, y_dtype, false);
+        return de.blocksStrided(s, w, x, x_dtype, rows, y, y_dtype, o_stride);
+    }
+
+    /// Decode 2 or 3 weights sharing input `x` with a single `rot_group` pass and optional output row stride `o_stride`.
+    pub fn decodeGroupStrided(de: *Dense, s: Stream, ws: []const Weight, x: u64, x_dtype: DType, rows: usize, ys: []const u64, y_dtype: DType, o_stride: usize) !void {
+        if (ws.len < 2 or ws.len > 3 or ys.len != ws.len or rows == 0 or rows > 128 or de.implementation == .tiles) {
+            for (ws, ys) |w, y| try de.decodeStrided(s, w, x, x_dtype, rows, y, y_dtype, o_stride);
+            return;
+        }
+        const k = ws[0].k;
+        const xh = try de.scratch(&de.xh, ws.len * rows * k * 2);
+        try de.lin.rotGroup(s, ws, x, x_dtype, rows, xh);
+        for (ws, ys, 0..) |w, y, i| {
+            const p = planOf(w);
+            const z: u64 = if (p.sk > 1) try de.scratch(&de.z, Linear.zBytes(w, 128)) else 0;
+            const counters = try de.grownCounters(s, Linear.counterBytes(w));
+            try de.lin.matmulPreRotStrided(s, w, rows, y, y_dtype, o_stride, xh + i * rows * k * 2, z, counters);
+        }
+    }
+
+    /// Prompt rows: whole-chunk Pfdense (FP8-TC or 4x2 BF16) for 5/6-bit mul1, else 128-row blocks.
     pub fn prompt(de: *Dense, s: Stream, w: Weight, x: u64, x_dtype: DType, rows: usize, y: u64, y_dtype: DType) !void {
         if (de.implementation == .tiles) return de.tiles(s, w, x, x_dtype, rows, y, y_dtype, true);
-        return de.blocks(s, w, x, x_dtype, rows, y, y_dtype);
+        return de.promptStrided(s, w, x, x_dtype, rows, y, y_dtype, 0);
+    }
+
+    /// Fused Ripple silu_clamp + FP8 rotation + Pfdense for down_proj (returns true if handled, false if caller should fall back).
+    pub fn promptSiluClampDown(de: *Dense, s: Stream, w: Weight, gu: u64, tmp_act: u64, rows: usize, y: u64, limit: f32) !bool {
+        if (de.pfd) |*pfd| {
+            if (Pfdense.supportsFp8(w) and rows >= 32) {
+                const xh = try de.scratch(&de.xh, rows * w.k * 2);
+                const sc_off: usize = ((rows * w.k + 255) / 256) * 256;
+                const xsc = xh + sc_off;
+                var r: launch_.Args = .{};
+                r.add(SiluClampRotInFp8C{
+                    .gu = gu,
+                    .suh = w.suh,
+                    .tmp = tmp_act,
+                    .x8 = xh,
+                    .xsc = xsc,
+                    .limit = limit,
+                    .m = @intCast(rows),
+                    .k = @intCast(w.k),
+                });
+                const threads: u32 = if (w.k > 8192) 512 else 256;
+                try launch_.launch(de.lin.silu_clamp_rot_in_fp8, .{
+                    .grid = .{ .x = @intCast(rows), .y = 1, .z = 1 },
+                    .block = .{ .x = threads, .y = 1, .z = 1 },
+                    .shared = 0,
+                    .pdl = de.lin.pdl,
+                }, s, &r);
+                try pfd.matmulPreRotFp8(s, w, rows, y, .bf16, w.n, xh, de.lin.pdl);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// Prompt rows with explicit output row stride `o_stride` (0 -> w.n).
+    pub fn promptStrided(de: *Dense, s: Stream, w: Weight, x: u64, x_dtype: DType, rows: usize, y: u64, y_dtype: DType, o_stride: usize) !void {
+        if (de.pfd) |*pfd| {
+            if (Pfdense.supports(w) and rows >= 32) {
+                const xh = try de.scratch(&de.xh, rows * w.k * 2);
+                const stride = if (o_stride > 0) o_stride else w.n;
+                return pfd.matmul(&de.lin, s, w, x, x_dtype, rows, y, y_dtype, stride, xh);
+            }
+        }
+        return de.blocksStrided(s, w, x, x_dtype, rows, y, y_dtype, o_stride);
+    }
+
+    /// Prompt 2 or 3 weights sharing `x` with a single grouped rotation + whole-chunk Pfdense.
+    pub fn promptGroupStrided(de: *Dense, s: Stream, ws: []const Weight, x: u64, x_dtype: DType, rows: usize, ys: []const u64, y_dtype: DType, o_stride: usize) !void {
+        if (ws.len >= 2 and ws.len <= 3 and ys.len == ws.len and rows >= 32 and de.pfd != null) {
+            const pfd = &de.pfd.?;
+            var all_ok = true;
+            for (ws) |w| {
+                if (!Pfdense.supports(w) or w.k != ws[0].k) all_ok = false;
+            }
+            if (all_ok) {
+                const k = ws[0].k;
+                const xh = try de.scratch(&de.xh, ws.len * rows * k * 2);
+                if (k <= 16384 and pfdenseFp8TcOn()) {
+                    try de.lin.rotGroupFp8(s, ws, x, x_dtype, rows, xh);
+                    for (ws, ys, 0..) |w, y, i| {
+                        const stride = if (o_stride > 0) o_stride else w.n;
+                        try pfd.matmulPreRotFp8(s, w, rows, y, y_dtype, stride, xh + i * rows * k * 2, de.lin.pdl);
+                    }
+                    return;
+                }
+                try de.lin.rotGroup(s, ws, x, x_dtype, rows, xh);
+                for (ws, ys, 0..) |w, y, i| {
+                    const stride = if (o_stride > 0) o_stride else w.n;
+                    try pfd.matmulPreRot(s, w, rows, y, y_dtype, stride, xh + i * rows * k * 2, de.lin.pdl);
+                }
+                return;
+            }
+        }
+        for (ws, ys) |w, y| try de.promptStrided(s, w, x, x_dtype, rows, y, y_dtype, o_stride);
     }
     pub fn candidateWeight(w: Weight) !candidate.Matrix {
         const st = strides(w.k, w.n, w.halves, false);
@@ -458,17 +894,18 @@ pub const Dense = struct {
         try de.lin.matmulGroup(s, ws, x, x_dtype, rows, ys, y_dtype, sc.xh, sc.z, sc.counters);
     }
 
-    fn blocks(de: *Dense, s: Stream, w: Weight, x: u64, x_dtype: DType, rows: usize, y: u64, y_dtype: DType) !void {
+    fn blocksStrided(de: *Dense, s: Stream, w: Weight, x: u64, x_dtype: DType, rows: usize, y: u64, y_dtype: DType, o_stride: usize) !void {
         const p = planOf(w);
         const z: u64 = if (p.sk > 1) try de.scratch(&de.z, Linear.zBytes(w, 128)) else 0;
         const counters = try de.grownCounters(s, Linear.counterBytes(w));
         const xe: u64 = if (x_dtype == .f32) 4 else 2;
         const ye: u64 = if (y_dtype == .f32) 4 else 2;
+        const y_row_elems: u64 = if (o_stride > 0) o_stride else w.n;
         var r: usize = 0;
         while (r < rows) : (r += 128) {
             const m = @min(rows - r, 128);
             const xh = try de.scratch(&de.xh, m * w.k * 2);
-            try de.lin.matmul(s, w, x + @as(u64, r) * w.k * xe, x_dtype, m, y + @as(u64, r) * w.n * ye, y_dtype, xh, z, counters);
+            try de.lin.matmulStrided(s, w, x + @as(u64, r) * w.k * xe, x_dtype, m, y + @as(u64, r) * y_row_elems * ye, y_dtype, o_stride, xh, z, counters);
         }
     }
 };

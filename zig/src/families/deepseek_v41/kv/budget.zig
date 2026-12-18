@@ -549,3 +549,11 @@ pub fn workspaceFloorGiB() !f64 {
 pub fn targetFloorGiB(hard: f64) !f64 {
     return @import("sys").environment.read(f64, "TF_DSV41_FLOOR_GIB", @max(5.0, hard));
 }
+
+/// MemAvailable every rank must stay above after a prompt to retain the 4K prefill workspace across prompts.
+pub fn workspaceRetainFloorGiB() !f64 {
+    const hard = try hardFloorGiB();
+    const ws = try workspaceFloorGiB();
+    const target = try targetFloorGiB(hard);
+    return @import("sys").environment.read(f64, "TF_DSV41_PF_WS_RETAIN_FLOOR_GIB", @max(ws + 1.0, target + 1.5));
+}

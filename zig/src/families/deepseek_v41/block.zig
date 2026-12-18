@@ -23,6 +23,8 @@ pub const Widths = struct {
     experts: std.AutoHashMapUnmanaged(u32, [2][2]u32) = .empty,
     /// each routed layer's expert K2s present (bit k2 set), gate/up and down: x3gm runs one launch a width present
     gm: std.AutoHashMapUnmanaged(u32, [2]u32) = .empty,
+    /// 0077: certified uniform routed-only gate/up K2 per layer (only when gate_up_mismatch == 0 and popcount(gm[0]) == 1)
+    gm_gu_uniform: std.AutoHashMapUnmanaged(u32, u32) = .empty,
     /// a release checkpoint's dense projections by weight prefix: FP8 blocks or BF16 (release_dense.zig)
     release: std.StringHashMapUnmanaged(@import("release_dense.zig").Form) = .empty,
 
@@ -65,6 +67,12 @@ pub const Options = struct {
     mhc_defer_hold: bool = false,
     /// TF_DSV41_COEF_LATE (with MHC_DEFER): a deferred coef launch moves to just before its sublayer's exchange
     coef_late: bool = false,
+    /// TF_DSV41_MHC_PROJ_DEFER (0059): ALL4 MIX=false boundary + single fused deferred proj_coef (0=off, 1..5=all, 11..15=backbone-only)
+    mhc_proj_defer: u8 = 0,
+    /// TF_DSV41_MHC_PROJ_MIN_ROWS (0059): minimum window rows n to activate 0059 (default 0)
+    mhc_proj_min_rows: i64 = 0,
+    /// TF_DSV41_MHC_PROJ_SPIN (0059): bounded tail spin cycles for proj_coef_kernel (default 2048)
+    mhc_proj_spin: i64 = 2048,
     mhc_defer_hold_rows: i64 = 0,
     /// TF_DSV41_MHC_PFDEC (0 = off): mixing sites of windows of at least this many rows on mhc_pf (block_wide.zig)
     mhc_pf_rows: i64 = 0,
@@ -76,6 +84,10 @@ pub const Options = struct {
     sms: i64 = 188,
     /// TF_DSV41_EXPERT_TOPP (lossy). null: no pruning; the router's tail rounds kit weights and groups experts itself
     expert_topp: ?f64 = null,
+    /// TF_DSV41_EXPERT_CACHE_GIB: NVMe slab cache for backbone routed experts (TP=1 on 128 GB GB10)
+    expert_slab: bool = false,
+    /// TF_DSV41_NON_BOS_GUARD: mask 22 1214 BOS-spine experts across 19 layers for pos>0 (pos==0 untouched)
+    non_bos_guard: bool = false,
     /// after each block, its streams with the last post applied out of place, to glue step "trace" (never served)
     trace: bool = false,
     /// DSpark's taps: boundaries entering target layers write the streams' mean into "w.taps" bf16 [n, 3 x hidden]
@@ -98,6 +110,14 @@ pub const Options = struct {
     stream_rb: i64 = 0,
     /// TF_DSV41_INDEX_BOUND: decode index scores and top-k as row-bounded twins that stop at each row's visible end
     index_bound: bool = false,
+    /// TF_DSV41_SHORT_IDX_SKIP (0050, default 1): skip decode indexer scoring/top-k when end <= ratio * index_topk
+    short_idx_skip: bool = true,
+    /// TF_DSV41_L20_ID_CAND (0078, default 1): skip L20 candidate topk & run reindex dense with topk_b mode 4 for ctx <= 16384
+    l20_id_cand: bool = true,
+    /// TF_DSV41_IDX_IOTA: an index layer whose top-k takes every entry it reads skips its query and scores (same bits)
+    idx_iota: bool = false,
+    /// TF_DSV41_ROT_FOLD mask (same bits): bit 0 wo_a writes wo_b's rotated rows, bit 1 the merge wo_a's (block_attn)
+    rot_fold: u3 = 0,
     /// decode knob set (same bits): ATTN_SPLIT, ATTN_ROPE, MHC_TAIL, MHC_DEFER, RG_PRUNE, PRUNE_KIT, MOE_BF16, RMS_FOLD
     r1: bool = false,
     /// TF_DSV41_ROUTER_GROUP_ROT: wide grouping and expert input rotation in one launch (default off).
@@ -178,8 +198,12 @@ pub const Emitter = struct {
     df_side: bool = false,
     df_join: bool = false,
     df_pending: bool = false,
-    /// TF_DSV41_COEF_LATE: the index of a deferred coefficient launch not joined yet (moved to the next exchange)
+    /// TF_DSV41_COEF_LATE / 0059: index of a deferred coef/proj_coef launch not joined yet, placement flags
     df_at: ?usize = null,
+    df_is_proj: bool = false,
+    df_which_attn: bool = false,
+    df_wob_at: ?usize = null,
+    df_mark_wob: bool = false,
     /// a multi-segment prefill: the current segment's first row in the run's per-row roles; 0 elsewhere
     row0: i64 = 0,
     /// TF_DSV41_PF_TBO (block_prefill.emitTbo): the call indexes where each layer's attention part and MoE part start
@@ -239,8 +263,70 @@ pub const Emitter = struct {
         x.defer_join = e.df_join;
         e.df_side = false;
         e.df_join = false;
-        if (e.o.coef_late and e.marks == null) try e.lateCoef(&x);
+        if (e.marks == null) {
+            if ((x.defer_side and std.mem.eql(u8, x.name, "tf_dsv41_mhc_cuda_v1.proj_coef")) or e.df_is_proj) {
+                try e.placeProjCoef(&x);
+            } else if (e.o.coef_late) {
+                try e.lateCoef(&x);
+            }
+        }
         try e.out.append(e.a, x);
+    }
+
+    /// 0059: asymmetric placement for deferred proj_coef (precedence over legacy coef_late).
+    /// Modes: 1..5 (all) or 11..15 (backbone-only): %10 => 1=imm/imm, 2=attn/exch, 3=wob/exch, 4=exch/exch (compact fallback: wob), 5=attn/down.
+    fn placeProjCoef(e: *Emitter, x: *const calls.Call) !void {
+        if (x.defer_side and std.mem.eql(u8, x.name, "tf_dsv41_mhc_cuda_v1.proj_coef")) {
+            e.df_at = e.out.items.len;
+            e.df_is_proj = true;
+            e.df_wob_at = null;
+            return;
+        }
+        const at = e.df_at orelse {
+            e.df_is_proj = false;
+            return;
+        };
+        const mode = e.o.mhc_proj_defer % 10;
+        if (e.df_mark_wob and e.df_wob_at == null) e.df_wob_at = e.out.items.len;
+        if (x.defer_join) {
+            // Mode 4 (exch/exch) hitting defer_join before exchange (e.g. DSpark ds_compact_final): fall back to before wo_b.
+            if (mode == 4 and e.df_which_attn) {
+                if (e.df_wob_at) |wob_idx| {
+                    if (wob_idx > at) {
+                        const c = e.out.orderedRemove(at);
+                        std.debug.assert(c.defer_side and !c.side and !c.fork and !c.join and !c.defer_join and c.begin == .none);
+                        try e.out.insert(e.a, wob_idx - 1, c);
+                    }
+                }
+            }
+            e.df_at = null;
+            e.df_is_proj = false;
+            e.df_wob_at = null;
+            return;
+        }
+        if (mode <= 1) {
+            e.df_at = null;
+            e.df_is_proj = false;
+            return;
+        }
+        if (x.side) return; // never relocate inside a branch side-stream region
+        const match: bool = if (e.df_which_attn) switch (mode) {
+            2, 5 => std.mem.eql(u8, x.name, "tf_dsv41_attn_cuda_v1.attn"),
+            3 => e.df_mark_wob,
+            4 => x.glue and std.mem.startsWith(u8, x.name, "glue.exchange"),
+            else => false,
+        } else switch (mode) {
+            2, 3, 4 => x.glue and std.mem.startsWith(u8, x.name, "glue.exchange"),
+            5 => std.mem.eql(u8, x.name, "tf_dsv41_x3ld_epi_v1.down"),
+            else => false,
+        };
+        if (!match) return;
+        e.df_at = null;
+        e.df_is_proj = false;
+        e.df_wob_at = null;
+        const c = e.out.orderedRemove(at);
+        std.debug.assert(c.defer_side and !c.side and !c.fork and !c.join and !c.defer_join and c.begin == .none);
+        try e.out.append(e.a, c);
     }
 
     /// TF_DSV41_COEF_LATE: a deferred coef launch moves to just before the next exchange of its fork region; same data.
@@ -336,16 +422,69 @@ pub const Emitter = struct {
         return e.fusedNorm(tag, ps, null);
     }
 
+    var dense_gb10_cached: ?bool = null;
+    var dense_gb10_mtp_cached: ?bool = null;
+    var dense_pdl_cached: ?bool = null;
+
+    fn denseGb10Enabled() bool {
+        if (dense_gb10_cached) |v| return v;
+        const v = @import("sys").environment.read(bool, "TF_DSV41_DENSE_GB10", true) catch true;
+        dense_gb10_cached = v;
+        return v;
+    }
+
+    fn denseGb10MtpEnabled() bool {
+        if (dense_gb10_mtp_cached) |v| return v;
+        const v = @import("sys").environment.read(bool, "TF_DSV41_DENSE_GB10_MTP", true) catch true;
+        dense_gb10_mtp_cached = v;
+        return v;
+    }
+
+    fn densePdlEnabled() bool {
+        if (dense_pdl_cached) |v| return v;
+        const v = @import("sys").environment.read(bool, "TF_DSV41_DENSE_PDL", false) catch false;
+        dense_pdl_cached = v;
+        return v;
+    }
+
     pub fn fusedNorm(e: *Emitter, tag: []const u8, ps: []const Proj, norm: ?Norm) !void {
+        return e.fusedRot(tag, ps, norm, .{});
+    }
+
+    /// TF_DSV41_ROT_FOLD: the next group rot_in rows (its suh, xh of row stride ld) a linear epilogue writes.
+    pub const RotOut = struct { suh: Arg, xh: Arg, ld: i64 };
+
+    /// out: this group linears also write the next group rotated rows; in: this group rows are already written.
+    pub const Rot = struct { out: ?RotOut = null, in: bool = false };
+
+    pub fn fusedRot(e: *Emitter, tag: []const u8, ps: []const Proj, norm: ?Norm, rot: Rot) !void {
         if (e.o.format == .release_fp8) {
             if (norm != null) return error.ReleaseRefusesR1; // RMS_FOLD is part of r1, which the release path refuses
             return @import("release_dense.zig").fused(e, tag, ps);
         }
         const m: usize = @intCast(e.n);
         const segs = try e.a.alloc(dense.Seg, ps.len);
+        var total_nb: usize = 0;
+        var all_gb10 = denseGb10Enabled() and m <= 64;
+        const mtp_gb10 = denseGb10MtpEnabled();
+        for (ps) |p| {
+            total_nb += p.n / 128;
+            const k2 = try e.w.k2(p.w);
+            if (k2 != 10 and !(mtp_gb10 and k2 == 8)) all_gb10 = false;
+        }
         for (ps, segs, 0..) |p, *s, i| {
-            const pl = dense.plan(p.k, p.n);
-            s.* = .{ .k = p.k, .n = p.n, .k2 = try e.w.k2(p.w), .sk = pl[0], .wk = pl[1], .out = i, .col = p.col };
+            const k2 = try e.w.k2(p.w);
+            var pl = dense.plan(p.k, p.n);
+            if (all_gb10 and total_nb >= 10) {
+                const kt = p.k / 16;
+                var sk: usize = 1;
+                while (total_nb * sk < 28 and sk < 8) sk *= 2;
+                if (kt % (sk * 8) == 0) {
+                    const pw = kt / (sk * 8);
+                    if (pw >= 8 and pw % 2 == 0) pl = .{ sk, 8 };
+                }
+            }
+            s.* = .{ .k = p.k, .n = p.n, .k2 = k2, .sk = pl[0], .wk = pl[1], .out = i, .col = p.col };
         }
         const lay = try dense.layout(segs, m);
         const xs = try e.a.alloc(Arg, ps.len);
@@ -357,14 +496,20 @@ pub const Emitter = struct {
             o.* = @intCast(lay.xh_off[i]);
         }
         const xh = try e.buf("L.{s}.xh", .{tag}, .f16, &.{@intCast(lay.xh_total)});
-        if (norm) |nm| {
+        const pdl = densePdlEnabled();
+        if (rot.in) {
+            if (norm != null) return error.Unsupported; // the rows were rotated without a norm
+        } else if (norm) |nm| {
             const ws = try e.a.alloc(Arg, ps.len);
             @memset(ws, nm.w);
-            try e.ext("tf_dsv41_x3seg_v3.rot_in", &.{ .{ .list = xs }, .{ .list = suh }, xh, try e.ints(offs), .{ .b = false }, .{ .list = ws }, .{ .f = nm.eps } });
-        } else try e.ext("tf_dsv41_x3seg_v3.rot_in", &.{ .{ .list = xs }, .{ .list = suh }, xh, try e.ints(offs), .{ .b = false } });
+            try e.ext("tf_dsv41_x3seg_v3.rot_in", &.{ .{ .list = xs }, .{ .list = suh }, xh, try e.ints(offs), .{ .b = pdl }, .{ .list = ws }, .{ .f = nm.eps } });
+        } else try e.ext("tf_dsv41_x3seg_v3.rot_in", &.{ .{ .list = xs }, .{ .list = suh }, xh, try e.ints(offs), .{ .b = pdl } });
         const z: Arg = if (lay.z_total > 0) try e.buf("L.{s}.z", .{tag}, .f32, &.{@intCast(lay.z_total)}) else .none;
         const counters = try e.buf("L.{s}.cnt", .{tag}, .i32, &.{@intCast(lay.c_total)});
+        const mark_wob = std.mem.eql(u8, tag, "wo_b");
         for (lay.launches[0..lay.n_launches]) |l| {
+            e.df_mark_wob = mark_wob;
+            defer e.df_mark_wob = false;
             const T = try e.a.alloc(Arg, l.count);
             const svh = try e.a.alloc(Arg, l.count);
             const ys = try e.a.alloc(Arg, l.count);
@@ -378,18 +523,42 @@ pub const Emitter = struct {
                 const st = dense.strides(s.k, s.k2);
                 try meta.appendSlice(e.a, &.{ @intCast(s.k), @intCast(s.n), @intCast(s.sk), @intCast(s.wk), st[0], st[1], @intCast(lay.xh_off[si]), @intCast(lay.z_off[si]), @intCast(lay.c_off[si]), @intCast(s.col), @intCast(l.p0[j]) });
             }
-            try e.ext("tf_dsv41_dense3_v1.linear", &.{
+            const args = [_]Arg{
                 xh,             .{ .list = T },           .{ .list = svh },                  .{ .list = ys },
                 z,              counters,                 try e.ints(meta.items),            .{ .i = @intCast(l.programs) },
-                .{ .i = l.k2 }, .{ .i = @intCast(l.wk) }, .{ .i = if (l.wk == 8) 1 else 3 }, .{ .b = false },
-            });
+                .{ .i = l.k2 }, .{ .i = @intCast(l.wk) }, .{ .i = if (l.wk == 8) 1 else 3 }, .{ .b = pdl },
+            };
+            if (rot.out) |r|
+                try e.ext("tf_dsv41_dense3_v1.linear", &(args ++ [_]Arg{ r.xh, r.suh, .{ .i = r.ld } }))
+            else
+                try e.ext("tf_dsv41_dense3_v1.linear", &args);
         }
+    }
+
+    /// Whether a projection shape and trellis width satisfy dense3 (lanes) divisibility rules.
+    pub fn dense3Eligible(k: i64, n: i64, k2: i64) bool {
+        if (k <= 0 or n <= 128 or @mod(k, 128) != 0 or @mod(n, 128) != 0) return false;
+        if (std.mem.indexOfScalar(u32, &dense.dense3_k2s, @intCast(k2)) == null) return false;
+        const pl0 = dense.plan(@intCast(k), @intCast(n));
+        const denom: i64 = @intCast(pl0[0] * pl0[1] * dense.groupSteps(@intCast(k2)));
+        return @mod(@divExact(k, 16), denom) == 0;
     }
 
     /// Upstream's rot_in + linear: one projection, its trellis as strips unless one 128-column block.
     pub fn upstream(e: *Emitter, w: []const u8, x: Arg, k: i64, n: i64, y: Arg) !void {
+        return e.upstreamMode(w, x, k, n, y, false);
+    }
+
+    /// 0062: upstream EXL3 linear with fused BF16-kit rounding in the store4 epilogue (eliminates glue.kit_logits).
+    pub fn upstreamKit(e: *Emitter, w: []const u8, x: Arg, k: i64, n: i64, y: Arg) !void {
+        return e.upstreamMode(w, x, k, n, y, true);
+    }
+
+    fn upstreamMode(e: *Emitter, w: []const u8, x: Arg, k: i64, n: i64, y: Arg, kit: bool) !void {
         if (e.o.format == .release_fp8) return @import("release_dense.zig").upstream(e, w, x, k, n, y);
         const k2: i64 = try e.w.k2(w);
+        if (e.o.r1 and e.n <= dense.rows_max and dense3Eligible(k, n, k2))
+            return e.fused(w, &.{.{ .w = w, .x = x, .y = y, .k = @intCast(k), .n = @intCast(n) }});
         const xh = try e.buf("L.{s}.xh", .{w}, .f16, &.{ e.n, k });
         try e.ext("tensorfold_exl3_linear_v4.rot_in", &.{ x, try e.weight("{s}.suh", .{w}, .f16, &.{k}), xh });
         const pl = dense.plan(@intCast(k), @intCast(n));
@@ -399,7 +568,7 @@ pub const Emitter = struct {
         else
             try e.strips(w, k, n);
         if (pl[0] != 1) return error.Unsupported; // no upstream linear on the decode path splits K
-        try e.ext("tensorfold_exl3_linear_v4.linear", &.{
+        try e.ext(if (kit) "tensorfold_exl3_linear_v4.linear_kit" else "tensorfold_exl3_linear_v4.linear", &.{
             xh,                                                            T,            .{ .i = st[0] }, .{ .i = st[1] },           try e.weight("{s}.svh", .{w}, .f16, &.{n}), .none, y, .none,
             try e.buf("L.{s}.cnt", .{w}, .i32, &.{8 * @divExact(n, 128)}), .{ .i = k2 }, .{ .i = 2 },     .{ .i = @intCast(pl[0]) }, .{ .i = @intCast(pl[1]) },
         });
@@ -575,4 +744,31 @@ pub fn k2Range(lo: u32, hi: u32) ![2]i64 {
     const ranges = [_][2]u32{ .{ 8, 8 }, .{ 2, 10 }, .{ 2, 12 } };
     for (ranges) |r| if (r[0] <= lo and hi <= r[1]) return .{ r[0], r[1] };
     return error.NoInstance;
+}
+
+/// DeepSeek-V4.1-Flash-1214 BOS-spine experts to mask (-10000.0) on non-BOS rows (sgl-project/sglang#58929).
+/// L36 E370 is intentionally excluded; pos == 0 (BOS) always uses the unmodified gate bias.
+pub fn nonBosMask(L: u32) []const u32 {
+    return switch (L) {
+        15 => &.{355},
+        16 => &.{3},
+        18 => &.{147},
+        20 => &.{180},
+        21 => &.{320},
+        22 => &.{121},
+        23 => &.{268},
+        24 => &.{339},
+        25 => &.{244},
+        26 => &.{170},
+        27 => &.{223},
+        28 => &.{7},
+        29 => &.{ 18, 243 },
+        30 => &.{50},
+        31 => &.{370},
+        33 => &.{332},
+        34 => &.{344},
+        35 => &.{ 282, 316, 364 },
+        37 => &.{290},
+        else => &.{},
+    };
 }

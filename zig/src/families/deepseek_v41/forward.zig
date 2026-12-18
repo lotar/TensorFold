@@ -94,6 +94,8 @@ pub const Forward = struct {
     graphs_default: bool = false,
     /// Engram's local shards (TF_DSV41_ENGRAM_DIR, engram_rows.zig), opened on first use; unset: synthetic index rows
     engram_rows: ?*er.Rows = null,
+    /// NVMe expert slab cache (TF_DSV41_EXPERT_CACHE_GIB, expert_slab.zig)
+    expert_slab: ?*@import("expert_slab.zig").Slab = null,
     engram_opened: bool = false,
     /// Engram read-ahead at the DSpark pass (TF_DSV41_ENGRAM_PREFETCH=0: rows read when the window needs them)
     engram_prefetch: bool = true,
@@ -138,6 +140,15 @@ pub const Forward = struct {
     progress: ?*@import("round_progress.zig").Progress = null,
     grammar: ?Grammar = null, // structured output (grammar_gpu.zig): grammar masks applied to "w.logits" before a pick
     calib_marks: std.ArrayList(u64) = .empty, // TF_DSV41_CALIB=measure: a follower's clock at each op_calib_mark
+    paged_rope: ?*@import("paged_rope.zig").PagedRope = null,
+
+    pub fn ensureRope(f: *Forward, lo: u64, hi: u64) !void {
+        if (f.paged_rope) |pr| try pr.ensureRanges(&.{.{ .lo = lo, .hi = hi }});
+    }
+
+    pub fn ensureRopeRanges(f: *Forward, ranges: []const @import("paged_rope.zig").Range) !void {
+        if (f.paged_rope) |pr| try pr.ensureRanges(ranges);
+    }
 
     pub fn init(gpa: std.mem.Allocator, cfg: *const Config, widths: *const block.Widths, opts: block.Options, runner: *run.Runner, comm: tp.collective.Collective) Forward {
         var o = opts;
@@ -282,6 +293,7 @@ pub const Forward = struct {
     /// One decode window: `ids` at the slot's position. This rank's logits stay in the runner's "w.logits".
     pub fn window(f: *Forward, ids_in: []const u32) !void {
         if (f.stage_rank != null) return error.StageNeedsBoundary;
+        try f.ensureRope(f.slot.pos, f.slot.pos + ids_in.len);
         return windowWithBoundary(f, ids_in, null, null);
     }
 
@@ -386,6 +398,7 @@ pub const Forward = struct {
     pub fn keep(f: *Forward, accepted: u32) !void {
         const p = f.slot.pending orelse return error.BadWindow;
         if (accepted >= p.n) return error.BadWindow;
+        if (f.expert_slab) |slab| slab.rollbackRejectedHeat(0, p.n, accepted);
         if (f.sess) |x| if (x.reserve) |reserve| try reserve(x.ptr, f.ids[0 .. accepted + 1]);
         try f.engramCheck(); // a gated window whose rows failed: its picks are not committed
         if (f.leads()) try f.link.?.send(&.{ op_keep, accepted });

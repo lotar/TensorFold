@@ -66,6 +66,9 @@ pub fn widths(a: std.mem.Allocator, w: *const load.Weights, p: *const plan.Plan)
             gm[proj] |= @as(u32, 1) << @intCast(words / 8);
         };
         try out.gm.put(a, l.index, gm);
+        if (l.gate_up_mismatch == 0 and @popCount(gm[0]) == 1) {
+            try out.gm_gu_uniform.put(a, l.index, @ctz(gm[0]));
+        }
     }
     return out;
 }

@@ -23,13 +23,14 @@ pub fn linearExt(o: dense.Ops, func: []const u8, args: []const Arg, kwargs: []co
         try o.rotIn(x.ptr, try ioType(x.dtype), try c.ptr(1), try c.ptr(2), try dim(x, 0), try dim(x, 1));
         return true;
     }
-    if (is(func, "linear") or is(func, "linear_skip")) {
+    if (is(func, "linear") or is(func, "linear_skip") or is(func, "linear_kit")) {
         const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "xh", "T", "stride_k", "stride_nb", "svh", "bias", "y", "Z", "counters", "K2", "cb", "SK", "WK", "skip" } };
         if (try c.int(10) != 2) return false; // mul1 only is built (every DeepSeek-V4.1 matrix)
         const xh = try c.tensor(0);
         const y = try c.tensor(6);
         const skip: u64 = if (is(func, "linear_skip")) try c.ptrOrNull(13) else 0;
-        try o.linear(xh.ptr, try c.ptr(1), try c.int(2), try c.int(3), try c.ptr(4), try c.ptrOrNull(5), y.ptr, try ioType(y.dtype), try c.ptrOrNull(7), try c.ptr(8), try dim(xh, 0), try dim(xh, 1), try dim(y, 1), try c.u(9), try c.usz(11), try c.usz(12), skip);
+        const y_dt: dense.DType = if (is(func, "linear_kit")) .f32_kit else try ioType(y.dtype);
+        try o.linear(xh.ptr, try c.ptr(1), try c.int(2), try c.int(3), try c.ptr(4), try c.ptrOrNull(5), y.ptr, y_dt, try c.ptrOrNull(7), try c.ptr(8), try dim(xh, 0), try dim(xh, 1), try dim(y, 1), try c.u(9), try c.usz(11), try c.usz(12), skip);
         return true;
     }
     if (is(func, "unpack")) {
@@ -81,7 +82,7 @@ pub fn segExt(o: dense.Ops, func: []const u8, args: []const Arg, kwargs: []const
         return true;
     }
     if (is(func, "linear")) {
-        const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "xh", "T", "svh", "ys", "Z", "counters", "meta", "programs", "K2", "WK", "minb", "pdl" } };
+        const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "xh", "T", "svh", "ys", "Z", "counters", "meta", "programs", "K2", "WK", "minb", "pdl", "rxh", "rsuh", "rld" } };
         const T = try c.list(1);
         const svh = try c.list(2);
         const ys = try c.list(3);
@@ -97,6 +98,7 @@ pub fn segExt(o: dense.Ops, func: []const u8, args: []const Arg, kwargs: []const
         const y_dtype = try ioType(y0.dtype);
         var tab = std.mem.zeroes(dense.LinTable);
         tab.n = @intCast(n);
+        var cols: [dense.max_seg]usize = undefined;
         for (0..n) |i| {
             var m: [11]i64 = undefined;
             for (&m, meta[11 * i ..][0..11]) |*v, a| v.* = switch (a) {
@@ -105,6 +107,7 @@ pub fn segExt(o: dense.Ops, func: []const u8, args: []const Arg, kwargs: []const
             };
             if (T[i] != .tensor or svh[i] != .tensor or ys[i] != .tensor) return error.WrongArgument;
             const y = ys[i].tensor;
+            cols[i] = @intCast(m[9]);
             tab.s[i] = .{
                 .xh = xh + 2 * @as(u64, @intCast(m[6])),
                 .T = T[i].tensor.ptr,
@@ -127,6 +130,15 @@ pub fn segExt(o: dense.Ops, func: []const u8, args: []const Arg, kwargs: []const
         const wk = try c.usz(9);
         const minb = try c.u(10);
         const pdl = try c.boolean(11, false);
+        // TF_DSV41_ROT_FOLD: each segment's rows also rotated into rxh at its own column (y's row is rxh's k)
+        if ((try c.opt(12)) != null) {
+            const rld = try c.usz(14);
+            if (!lanes) return error.WrongArgument;
+            for (ys) |ya| if (ya.tensor.stride[0] != @as(i64, @intCast(rld))) return error.WrongArgument;
+            const ro = dense.rotOut(cols[0..n], try c.ptr(12), try c.ptr(13), rld) catch return error.Unsupported;
+            try o.lanesRotLinear(tab, ro, y_dtype, M, programs, k2, wk, minb, pdl);
+            return true;
+        }
         if (lanes) try o.lanesLinearRaw(tab, y_dtype, M, programs, k2, wk, minb, pdl) else try o.segLinearRaw(tab, y_dtype, M, programs, k2, wk, minb, pdl);
         return true;
     }
@@ -226,7 +238,7 @@ pub fn expertsExt(o: exl3.Ops, func: []const u8, args: []const Arg, kwargs: []co
         const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "Z", "pick", "svh_d", "y", "wts", "out", "rows", "P", "D", "SK", "slots", "E" } };
         const out = try c.tensor(5);
         if (out.dtype != .f32 and out.dtype != .bf16) return error.WrongArgument;
-        try o.downCombine(try c.ptr(0), try c.ptr(1), try c.ptr(2), try c.ptr(3), try c.ptr(4), out.ptr, try c.usz(6), try c.usz(7), try c.usz(8), try c.usz(9), try c.usz(10), try c.usz(11), out.dtype == .bf16);
+        try o.downCombine(try c.ptr(0), try c.ptr(1), try c.ptr(2), try c.ptrOrNull(3), try c.ptr(4), out.ptr, try c.usz(6), try c.usz(7), try c.usz(8), try c.usz(9), try c.usz(10), try c.usz(11), out.dtype == .bf16);
         return true;
     }
     if (is(func, "dequant")) {
@@ -292,6 +304,33 @@ pub fn x3ldEpiExt(o: exl3.Ops, func: []const u8, args: []const Arg, kwargs: []co
     return false;
 }
 
+var gm_v3_cached: ?bool = null;
+var gm_v3_fixed_cached: ?bool = null;
+var gm_fp8_cached: ?bool = null;
+
+fn gmV3Enabled() bool {
+    if (gm_v3_cached) |v| return v;
+    const v = @import("sys").environment.read(bool, "TF_DSV41_GM_V3", true) catch true;
+    gm_v3_cached = v;
+    return v;
+}
+
+fn gmV3FixedEnabled() bool {
+    if (gm_v3_fixed_cached) |v| return v;
+    const v = @import("sys").environment.read(bool, "TF_DSV41_GM_V3_FIXED", true) catch true;
+    gm_v3_fixed_cached = v;
+    if (v) std.log.scoped(.dsv41).info("x3gm v3 fixed-width GU1 (0077): enabled (K2=5/6, TF_DSV41_GM_V3_FIXED=1)", .{});
+    return v;
+}
+
+fn gmFp8Enabled() bool {
+    if (gm_fp8_cached) |v| return v;
+    const v = @import("sys").environment.read(bool, "TF_DSV41_GM_FP8", true) catch true;
+    gm_fp8_cached = v;
+    if (v) std.log.scoped(.dsv41).info("x3gm FP8 E4M3 gate/up (0090): enabled (K2=5/6, 3 CTAs/SM, TF_DSV41_GM_FP8=1)", .{});
+    return v;
+}
+
 // tf_dsv41_x3gm_v1 (x3gm.cpp)
 pub fn x3gmExt(o: exl3.Ops, func: []const u8, args: []const Arg, kwargs: []const Kw) !bool {
     if (is(func, "gateup")) {
@@ -305,8 +344,26 @@ pub fn x3gmExt(o: exl3.Ops, func: []const u8, args: []const Arg, kwargs: []const
         return true;
     }
     if (is(func, "gateup2")) {
-        const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "xg", "xu", "tg", "tu", "k2e", "order", "pe", "poff", "pcnt", "npass", "ticket", "svh_g", "svh_u", "suh_d", "xd", "K", "N", "shx", "cfg", "use_ticket", "limit", "tables" } };
-        try o.gm2Gateup(try c.ptr(0), try c.ptr(1), try c.ptr(2), try c.ptr(3), try c.ptr(4), try c.ptr(5), try c.ptr(6), try c.ptr(7), try c.ptr(8), try c.ptr(9), try c.ptr(10), try c.ptr(11), try c.ptr(12), try c.ptr(13), try c.ptr(14), try c.usz(15), try c.usz(16), try c.boolean(17, false), try c.usz(18), try c.boolean(19, true), @floatCast(try c.float(20)), try c.boolean(21, false));
+        const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "xg", "xu", "tg", "tu", "k2e", "order", "pe", "poff", "pcnt", "npass", "ticket", "svh_g", "svh_u", "suh_d", "xd", "K", "N", "shx", "cfg", "use_ticket", "limit", "tables", "fixed_k2" } };
+        const shx = try c.boolean(17, false);
+        const cfg = try c.usz(18);
+        const fixed_k2: u32 = if ((try c.opt(22)) != null and gmV3FixedEnabled()) try c.u(22) else 0;
+        if (gmV3Enabled() and cfg != exl3.gu2_cfg) {
+            const xg = try c.ptr(0);
+            const xu = try c.ptr(1);
+            const K = try c.usz(15);
+            const N = try c.usz(16);
+            const tables = try c.boolean(21, false);
+            const pairs = if (xu > xg and K > 0) (xu - xg) / (2 * K) else 0;
+            if (gmFp8Enabled() and !shx and tables and (fixed_k2 == 5 or fixed_k2 == 6) and K % 128 == 0 and K <= 8192 and pairs >= 128 and (xu - xg) == 2 * pairs * K) {
+                try o.gm3Fp8Gateup(fixed_k2, xg, xu, try c.ptr(2), try c.ptr(3), try c.ptr(4), try c.ptr(5), try c.ptr(6), try c.ptr(7), try c.ptr(8), try c.ptr(9), try c.ptr(10), try c.ptr(11), try c.ptr(12), try c.ptr(13), try c.ptr(14), K, N, try c.boolean(19, true), @floatCast(try c.float(20)), tables);
+            } else {
+                const v = exl3.v3_default.gu[if (shx) 0 else 1];
+                try o.gm3GateupFixed(v, fixed_k2, xg, xu, try c.ptr(2), try c.ptr(3), try c.ptr(4), try c.ptr(5), try c.ptr(6), try c.ptr(7), try c.ptr(8), try c.ptr(9), try c.ptr(10), try c.ptr(11), try c.ptr(12), try c.ptr(13), try c.ptr(14), K, N, shx, try c.boolean(19, true), @floatCast(try c.float(20)), tables);
+            }
+        } else {
+            try o.gm2Gateup(try c.ptr(0), try c.ptr(1), try c.ptr(2), try c.ptr(3), try c.ptr(4), try c.ptr(5), try c.ptr(6), try c.ptr(7), try c.ptr(8), try c.ptr(9), try c.ptr(10), try c.ptr(11), try c.ptr(12), try c.ptr(13), try c.ptr(14), try c.usz(15), try c.usz(16), shx, cfg, try c.boolean(19, true), @floatCast(try c.float(20)), try c.boolean(21, false));
+        }
         return true;
     }
     if (is(func, "down2")) {
@@ -315,9 +372,20 @@ pub fn x3gmExt(o: exl3.Ops, func: []const u8, args: []const Arg, kwargs: []const
         return true;
     }
     if (is(func, "rot")) {
-        const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "x", "x_stride", "pick", "suh0", "suh1", "out0", "out1", "K", "slots", "pairs", "mats" } };
+        const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "x", "x_stride", "pick", "suh0", "suh1", "out0", "out1", "K", "slots", "pairs", "mats", "fixed_k2" } };
         const x = try c.tensor(0);
-        try o.gmRot(try input(x.dtype), x.ptr, try c.usz(1), try c.ptr(2), try c.ptr(3), try c.ptr(4), try c.ptr(5), try c.ptr(6), try c.usz(7), try c.usz(8), try c.usz(9), try c.usz(10));
+        const out0 = try c.ptr(5);
+        const out1 = try c.ptr(6);
+        const K = try c.usz(7);
+        const slots = try c.usz(8);
+        const pairs = try c.usz(9);
+        const mats = try c.usz(10);
+        const fixed_k2: u32 = if ((try c.opt(11)) != null and gmV3FixedEnabled()) try c.u(11) else 0;
+        if (gmFp8Enabled() and gmV3Enabled() and mats == 2 and x.dtype == .bf16 and (fixed_k2 == 5 or fixed_k2 == 6) and K % 128 == 0 and K <= 8192 and pairs >= 128 and out1 > out0 and (out1 - out0) == 2 * pairs * K) {
+            try o.gmRotQuantE4m3(x.ptr, try c.usz(1), try c.ptr(2), try c.ptr(3), try c.ptr(4), out0, out1, K, slots, pairs);
+        } else {
+            try o.gmRot(try input(x.dtype), x.ptr, try c.usz(1), try c.ptr(2), try c.ptr(3), try c.ptr(4), out0, out1, K, slots, pairs, mats);
+        }
         return true;
     }
     if (is(func, "dequant")) {

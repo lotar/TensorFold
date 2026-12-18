@@ -70,6 +70,7 @@ const rules = std.StaticStringMap(Rule).initComptime(.{
     .{ "attn.compressor.wgate.weight", Rule{ .name = "attn.comp_wgate.plain", .out = .f32_via_bf16 } },
     .{ "attn.indexer.wk.weight", Rule{ .name = "attn.ix_wk.plain", .out = .f32_via_bf16 } },
     .{ "attn.indexer.wq_b.weight", Rule{ .name = "attn.ix_wq_b.plain", .out = .f32_via_bf16 } },
+    .{ "engram.wkv.weight", Rule{ .name = "engram.wkv.plain", .out = .f32_via_bf16 } },
     .{ "ffn.gate.weight", Rule{ .name = "moe.gate", .out = .bf16 } },
     .{ "ffn.gate.bias", Rule{ .name = "moe.bias", .out = .f32 } },
     .{ "engram.q_weight", Rule{ .name = "engram.qk", .out = .qk } },
@@ -118,6 +119,8 @@ pub const Builder = struct {
     pack: *const Pack,
     out: std.ArrayList(Named) = .empty,
     metadata_only: bool = false,
+    skip_backbone_experts: bool = false,
+    backbone_layers: u32 = 0,
 
     pub fn deinit(b: *Builder) void {
         for (b.out.items) |n| {
@@ -228,15 +231,17 @@ pub const Builder = struct {
     }
 
     /// A routed projection: `.trellis` [E, kt, nt, words] (stack) or `.data` (ragged), `.suh` [E, K], `.svh` [E, N].
-    fn experts(b: *Builder, base: []const u8, x: *const plan.ExpertsPlan) !void {
-        var img: stage.ExpertsImage = if (b.metadata_only) .{ .trellis = &.{}, .suh = &.{}, .svh = &.{}, .k2 = &.{}, .offsets = &.{} } else try stage.experts(b.gpa, b.io, b.pack, x);
+    fn experts(b: *Builder, base: []const u8, x: *const plan.ExpertsPlan, skip_trellis: bool) !void {
+        var img: stage.ExpertsImage = if (b.metadata_only) .{ .trellis = &.{}, .suh = &.{}, .svh = &.{}, .k2 = &.{}, .offsets = &.{} } else if (skip_trellis) try stage.expertsScalesOnly(b.gpa, b.io, b.pack, x) else try stage.experts(b.gpa, b.io, b.pack, x);
         defer img.deinit(b.gpa);
         const l = &x.form.exl3.layout;
         const e = l.count();
         var nb: [160]u8 = undefined;
-        if (l.kind == .stack) {
-            try b.put(try std.fmt.bufPrint(&nb, "{s}.trellis", .{base}), .i16, &.{ e, l.k_tiles, l.n_tiles, l.words[0] }, try b.copy(img.trellis));
-        } else try b.put(try std.fmt.bufPrint(&nb, "{s}.data", .{base}), .i16, &.{@intCast(l.elements)}, try b.copy(img.trellis));
+        if (!skip_trellis) {
+            if (l.kind == .stack) {
+                try b.put(try std.fmt.bufPrint(&nb, "{s}.trellis", .{base}), .i16, &.{ e, l.k_tiles, l.n_tiles, l.words[0] }, try b.copy(img.trellis));
+            } else try b.put(try std.fmt.bufPrint(&nb, "{s}.data", .{base}), .i16, &.{@intCast(l.elements)}, try b.copy(img.trellis));
+        }
         try b.put(try std.fmt.bufPrint(&nb, "{s}.suh", .{base}), .f16, &.{ e, 16 * @as(usize, l.k_tiles) }, try b.copy(img.suh));
         try b.put(try std.fmt.bufPrint(&nb, "{s}.svh", .{base}), .f16, &.{ e, 16 * @as(usize, l.n_tiles) }, try b.copy(img.svh));
     }
@@ -314,9 +319,10 @@ pub const Builder = struct {
         if (pending != null) return error.EngramHalf;
         for (&l.experts, [_][]const u8{ "w1", "w2", "w3" }) |*x, w| {
             const base = try std.fmt.bufPrint(&nb, "L{d}.moe.{s}", .{ l.index, w });
+            const skip = b.skip_backbone_experts and l.index < b.backbone_layers;
             switch (x.form) {
                 .mxfp4 => try b.releaseExperts(base, l.prefix, x),
-                .exl3 => try b.experts(base, x),
+                .exl3 => try b.experts(base, x, skip),
                 .tfq6 => {},
             }
         }

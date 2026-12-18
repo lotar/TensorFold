@@ -137,6 +137,7 @@ pub fn plan(srv: *Server, cx: *Cx, is_chat: bool, raw: Value, format: ?[]const u
         input.messages = try messages.normalizeWith(cx, body.get("messages"), "system", srv.needs_user_after_tool, srv.media());
         input.prefill = try @import("prefill.zig").asked(cx, body, input.messages);
         input.tools = if (srv.text.native_deepseek) try @import("deepseek_request.zig").active(cx, body.get("tools"), body.get("tool_choice")) else try tool_specs.active(cx, body.get("tools"), body.get("tool_choice"));
+        input.prediction = parsePrediction(cx.a, body.get("prediction"));
     } else if (body.get("messages")) |m| if (m == .array and m.array.len > 0) {
         input.messages = try messages.normalizeWith(cx, m, "system", srv.needs_user_after_tool, srv.media());
     };
@@ -199,6 +200,41 @@ pub fn plan(srv: *Server, cx: *Cx, is_chat: bool, raw: Value, format: ?[]const u
     };
 }
 
+/// Parse OpenAI `prediction`: `{"type": "content", "content": "..." | [{"type": "text", "text": "..."}]}` (0072).
+/// Malformed or oversized (>4 MiB) predictions are silently ignored.
+fn parsePrediction(a: Allocator, raw: ?Value) []const []const u8 {
+    const obj = raw orelse return &.{};
+    if (obj != .object) return &.{};
+    const kind = obj.get("type") orelse return &.{};
+    if (kind != .string or !std.mem.eql(u8, kind.string, "content")) return &.{};
+    const content = obj.get("content") orelse return &.{};
+    const max_bytes: usize = 4 * 1024 * 1024;
+    switch (content) {
+        .string => |s| {
+            if (s.len == 0 or s.len > max_bytes) return &.{};
+            const one = a.alloc([]const u8, 1) catch return &.{};
+            one[0] = s;
+            return one;
+        },
+        .array => |arr| {
+            var parts: std.ArrayList([]const u8) = .empty;
+            var total: usize = 0;
+            for (arr) |item| {
+                if (item != .object) continue;
+                const itype = item.get("type") orelse continue;
+                if (itype != .string or !std.mem.eql(u8, itype.string, "text")) continue;
+                const txt = item.get("text") orelse continue;
+                if (txt != .string or txt.string.len == 0) continue;
+                if (total + txt.string.len > max_bytes) break;
+                parts.append(a, txt.string) catch break;
+                total += txt.string.len;
+            }
+            return parts.items;
+        },
+        else => return &.{},
+    }
+}
+
 /// The chat or completion reply to ``raw`` (already decoded), written to ``out``.
 pub fn run(srv: *Server, a: Allocator, out: Out, gone: Gone, is_chat: bool, raw: Value) void {
     runNamed(srv, a, out, gone, is_chat, raw, null, true, false, true);
@@ -245,7 +281,7 @@ pub fn runNamed(srv: *Server, a: Allocator, out: Out, gone: Gone, is_chat: bool,
     if (p.choices > 1) return @import("choices.zig").run(srv, a, observed, gone, is_chat, p, raw);
     if (srv.config.journal != null or srv.config.request_log_replies) p.input.trace = &trace;
     const turn = cortheon.begin(srv, a, raw, id, is_chat, &p.input);
-    var r: Run = .{ .srv = srv, .a = a, .out = observed, .is_chat = is_chat, .plan = p, .id = id, .created = std.Io.Clock.real.now(srv.io).toSeconds(), .turn = turn, .call_ids = .{ .key = &srv.tool_ids, .body = raw } };
+    var r: Run = .{ .srv = srv, .a = a, .out = observed, .is_chat = is_chat, .plan = p, .id = id, .created = std.Io.Clock.real.now(srv.io).toSeconds(), .turn = turn, .call_ids = .{ .key = &srv.tool_ids, .body = raw }, .withhold_cut_call = openai_route };
     if (p.stream) r.stream(gone, field) else r.whole(gone, field);
 }
 
@@ -269,6 +305,7 @@ pub const Run = struct {
     turn: ?*cortheon.Turn = null, // --cortheon's work on this request
     call_ids: ids.Calls, // the reply's tool-call ids, from this request (openai_calls.zig)
     warm: bool = true, // the next turn prefills from this reply (one of n choices: choice 0's alone)
+    withhold_cut_call: bool = false, // the whole reply drops a cut call whose arguments do not parse (openai_calls.zig)
 
     fn chunk(r: *Run, delta: ?Value, finish: ?[]const u8) Allocator.Error!Value {
         const a = r.a;

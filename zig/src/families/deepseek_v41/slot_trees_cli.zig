@@ -174,7 +174,7 @@ fn runConcurrentBranched(tgt: iface.Target, k_streams: usize, want_a: []const u3
 }
 
 pub fn main(gpa: std.mem.Allocator, io: std.Io, pack: []const u8, assets: []const u8) !u8 {
-    const s = try se.Served.open(gpa, io, pack, assets, true, null, null);
+    const s = try se.Served.open(gpa, io, pack, assets, true, null, null, null);
     defer se.Served.close(s);
     const b = s.m.rows orelse return error.SlotsRequired;
     if (s.m.slots < 4) return error.SlotsRequired;

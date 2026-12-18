@@ -214,10 +214,10 @@ pub const SlotPass = struct {
                     // refused, not a silent host chain: the variant comes from the AOT fill (aot-needs lists it)
                     const ch = try dsd.Chain.init(gpa, r, n, nslots, c, f.cfg.hidden, one.conf != null);
                     errdefer ch.deinit();
-                    if (try ch.probe(r, f.cfg, f.widths, f.opts)) |S| {
+                    if (!ch.useCuda()) if (try ch.probe(r, f.cfg, f.widths, f.opts)) |S| {
                         std.log.err("draft chain: TF_DSV41_DRAFT_CHAIN=1, but the AOT set has no _chain variant for {d} slot(s) (N {d}, KP {d}, candidates {d}, confidence head {}): merge a fill that holds it (tf-dsv41 aot-needs lists it, recipe/triton_fill.py compile), or set TF_DSV41_DRAFT_CHAIN=0", .{ S, n, emit.chain_kp, c, one.conf != null });
                         return error.MissingChainVariant;
-                    }
+                    };
                     x.dev.?.chain = ch;
                 }
                 if (try overlapFromEnv()) {
@@ -350,7 +350,9 @@ pub const SlotPass = struct {
     }
 
     fn heads(p: *anyopaque) ?dspark.Markov {
-        return self(p).one.markov;
+        const x = self(p);
+        x.one.ensureHostMarkov() catch return null;
+        return x.one.markov;
     }
 
     fn reset(p: *anyopaque, slot: u32) void {
@@ -407,7 +409,9 @@ pub const SlotPass = struct {
                 const o = out[i];
                 const cd = x.cand[j * n * c ..][0 .. n * c];
                 const cv = x.cval[j * n * c ..][0 .. n * c];
+                try x.one.ensureHostMarkov();
                 try dspark.chain(scratch.allocator(), x.one.markov, cd, cv, c, a.anchor, a.params, if (x.one.conf != null) x.hid[j * n * D ..][0 .. n * D] else null, o.drafts, o.conf);
+                if (x.dev != null) x.one.releaseHostMarkov();
                 if (o.cand) |t| {
                     if (t.len != cd.len) return error.CandidateWidth;
                     @memcpy(t, cd);
@@ -438,6 +442,11 @@ pub const SlotPass = struct {
     fn runGroup(x: *SlotPass, ms: []const rows.Member) !void {
         const f = x.f;
         const n: u32 = f.cfg.dspark_block;
+        if (f.paged_rope != null) {
+            var rgs: [16]@import("paged_rope.zig").Range = undefined;
+            for (ms, rgs[0..ms.len]) |m, *rg| rg.* = .{ .lo = m.start, .hi = m.start + n };
+            try f.ensureRopeRanges(rgs[0..ms.len]);
+        }
         const lay = emit.Layout.of(@intCast(ms.len), n, f.cfg.window);
         const r = f.runner;
         try r.stream.synchronize();

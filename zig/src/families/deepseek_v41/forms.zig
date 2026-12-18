@@ -11,6 +11,7 @@ pub const Source = struct {
     d: *const cuda.Driver,
     weights: *const load.Weights,
     plan: *const plan.Plan,
+    expert_slab: ?*@import("expert_slab.zig").Slab = null,
 
     fn download(s: *const Source, a: std.mem.Allocator, name: []const u8) ![]u8 {
         const t = s.weights.get(name) orelse return error.MissingWeight;
@@ -91,14 +92,20 @@ fn buildArena(a: std.mem.Allocator, s: *const Source, role: []const u8) !?[]cons
         return out;
     }
     if (std.mem.startsWith(u8, what, "tp")) {
+        const sh = s.weights.get(try std.fmt.allocPrint(a, "{s}.trellis", .{shared})) orelse return error.MissingWeight;
+        const out = try a.alloc(u8, 8 * (E + 1));
+        if (s.expert_slab) |slab| {
+            if (L < slab.num_layers) {
+                slab.fillInitialTp(L, @intCast(proj), sh.ptr, out);
+                return out;
+            }
+        }
         // trellis address = ragged base + offset, shared expert last; a uniform stack ("<w>.trellis"): same offsets
         const data = s.weights.get(try std.fmt.allocPrint(a, "{s}.moe.{s}.data", .{ layer, w })) orelse uniform: {
             const t = s.weights.get(try std.fmt.allocPrint(a, "{s}.moe.{s}.trellis", .{ layer, w })) orelse return error.MissingWeight;
             if (t.len != lay.trellisBytes()) return error.ExpertStackSize;
             break :uniform t;
         };
-        const sh = s.weights.get(try std.fmt.allocPrint(a, "{s}.trellis", .{shared})) orelse return error.MissingWeight;
-        const out = try a.alloc(u8, 8 * (E + 1));
         for (0..E) |e| std.mem.writeInt(u64, out[8 * e ..][0..8], data.ptr + lay.byteOffset(e), .little);
         std.mem.writeInt(u64, out[8 * E ..][0..8], sh.ptr, .little);
         return out;

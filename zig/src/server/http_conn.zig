@@ -85,6 +85,13 @@ pub const Conn = struct {
     fresh_id: [36]u8 = undefined,
 
     pub fn init(gpa: Allocator, fd: posix.socket_t, peer: []const u8) !Conn {
+        if (fd >= 0) {
+            const one: c_int = 1;
+            if (platform.windows)
+                platform.posix.setsockopt(fd, platform.posix.IPPROTO.TCP, platform.posix.TCP.NODELAY, std.mem.asBytes(&one)) catch {}
+            else
+                _ = std.c.setsockopt(fd, std.posix.IPPROTO.TCP, std.posix.TCP.NODELAY, &one, @sizeOf(c_int));
+        }
         return .{ .fd = fd, .peer = peer, .gpa = gpa, .buf = try gpa.alloc(u8, 2 * max_line + 8192) };
     }
 

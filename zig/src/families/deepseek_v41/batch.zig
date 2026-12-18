@@ -51,9 +51,7 @@ pub const Batch = struct {
     /// with taps: the pending windows' taps rows of a round split over forwards (taps_stash_role), null without
     taps_stash: ?cuda.DeviceBuffer = null,
     stages: std.ArrayList(graphs.EngramStage) = .empty,
-    /// each key's row program (emitted once, the forward's arena)
-    programs: std.AutoHashMapUnmanaged(graphs.Key, []const calls.Call) = .empty,
-    taps_at: std.AutoHashMapUnmanaged(graphs.Key, ?usize) = .empty, // each key's program's last "w.taps" call, cached
+    programs: graphs.Programs(batch_graph.Program) = .{},
     g: ?Graphs = null,
     pend: []?Pend,
     /// the last window's rows (real, padded)
@@ -72,7 +70,7 @@ pub const Batch = struct {
         rows: u64 = 0,
         padded: u64 = 0,
         split: u64 = 0,
-        builds: u64 = 0, // first uses of a key: program emitted (host ms in build_ns); `eager`: windows without a graph
+        builds: u64 = 0, // program cache misses; `eager`: windows without a graph
         build_ns: u64 = 0,
         captures: u64 = 0,
         capture_ns: u64 = 0,
@@ -169,7 +167,6 @@ pub const Batch = struct {
         for (b.stages.items) |*st| st.deinit();
         b.stages.deinit(b.gpa);
         b.programs.deinit(b.gpa);
-        b.taps_at.deinit(b.gpa);
         b.tab.deinit();
         b.gpa.free(b.pend);
         b.gpa.destroy(b);
@@ -180,9 +177,11 @@ pub const Batch = struct {
         const k = f.kv orelse return error.RowsNeedPool;
         // the row table is Batch's own buffer: Runner.bind leaves an external role alone (its address set in init)
         try f.runner.external(rowmode.table_role, 0);
-        const a = f.arena.allocator();
         for (rowtab.buckets) |R| {
             if (R > cap) break;
+            var ta = std.heap.ArenaAllocator.init(f.gpa);
+            defer ta.deinit();
+            const a = ta.allocator();
             const cs = try block.emit(a, f.cfg, f.widths, rowOptions(f), try f.backbone(a), R, f.opts.limit - R, true);
             try p.add(try rowmode.transform(a, cs, R, .{ .slots = nslots, .rmax = cap, .pts = k.slot.max_pages }));
         }
@@ -241,10 +240,16 @@ pub const Batch = struct {
         }
         try @import("forward_prefill.zig").reservePages(f, needs[0..mix.len]);
         try k.dev.syncTables();
+        if (f.paged_rope != null) {
+            var rgs: [16]@import("paged_rope.zig").Range = undefined;
+            for (mix, rgs[0..mix.len]) |m, *rg| rg.* = .{ .lo = m.start, .hi = m.start + m.rows };
+            try f.ensureRopeRanges(rgs[0..mix.len]);
+        }
         pt.mark(.tables);
         const s = b.settings;
         const key: graphs.Key = .{ .rows = R, .ctx = graphs.bucketOf(rowtab.lastPos(mix), s.bucket, s.grow) };
-        const cs = try b.program(key, s);
+        const prog = try b.program(key, s);
+        const cs = prog.calls;
         pt.mark(.program);
         const r = f.runner;
         b.lap(&tp, &b.stats.prep_ns);
@@ -275,6 +280,7 @@ pub const Batch = struct {
             b.hash_ids = ids;
         }
         defer {
+            b.current = &.{};
             b.hash_mix = &.{};
             b.hash_ids = &.{};
         }
@@ -290,7 +296,7 @@ pub const Batch = struct {
         b.marked = false;
         if (r.taps_mark) |*m| {
             m.armed = true;
-            b.marked = (b.taps_at.get(key) orelse null) != null;
+            b.marked = prog.taps_at != null;
         }
         defer if (r.taps_mark) |*m| {
             m.armed = false;
@@ -338,6 +344,7 @@ pub const Batch = struct {
         defer b.lap(&tk, &b.stats.keep_ns);
         if (accepted >= p.n) return error.BadWindow;
         const f = b.f;
+        if (f.expert_slab) |slab| slab.rollbackRejectedHeat(p.a, p.n, accepted);
         if (b.sess) |x| try x.reserveAt(slot, p.ids[0 .. accepted + 1]);
         var pt = WinProf.start(b.prof);
         defer pt.endAs(.keep);

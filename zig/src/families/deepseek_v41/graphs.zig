@@ -28,6 +28,7 @@ fn canonicalNumber(name: [:0]const u8) !void {
 pub const Settings = struct {
     on: bool = false,
     max: u32 = 48,
+    programs_max: u32 = 128,
     bucket: u32 = 2048,
     grow: f64 = 1.25,
     rows_max: u32 = 64,
@@ -52,6 +53,7 @@ pub const Settings = struct {
         var s: Settings = .{ .on = on_default };
         s.on = try @import("sys").environment.read(bool, "TF_DSV41_GRAPHS", on_default);
         s.max = try @import("sys").environment.read(u32, "TF_DSV41_GRAPHS_MAX", 48);
+        s.programs_max = try @import("sys").environment.read(u32, "TF_DSV41_PROGRAMS_MAX", @max(s.programs_max, 2 * s.max));
         try canonicalNumber("TF_DSV41_GRAPH_BUCKET");
         s.bucket = try @import("sys").environment.read(u32, "TF_DSV41_GRAPH_BUCKET", 2048);
         s.grow = try @import("sys").environment.read(f64, "TF_DSV41_GRAPH_BUCKET_GROW", 1.25);
@@ -70,8 +72,8 @@ pub const Settings = struct {
     }
 };
 
-/// The end (exclusive) of bucket `b`: `size` steps, then x `grow` (truncated) rounded up to `size`, at least one step.
-pub fn endOf(b: u32, size: u64, grow: f64) u64 {
+/// Legacy context bucket end (exclusive): `size` steps, then x `grow` (truncated) rounded up to `size`.
+fn legacyEndOf(b: u32, size: u64, grow: f64) u64 {
     var e: u64 = size * @min(b + 1, linear);
     var i: u32 = linear;
     while (i <= b) : (i += 1) {
@@ -82,6 +84,17 @@ pub fn endOf(b: u32, size: u64, grow: f64) u64 {
         e = @max(nxt, e + size);
     }
     return e;
+}
+
+/// The end (exclusive) of bucket `b`: for default size 2048, sub-buckets 512 and 1024 precede 2048+ so
+/// short-context graphs skip all 8 (<=512) or ratio-2 (<=1024) indexers; custom bucket sizes are unchanged.
+pub fn endOf(b: u32, size: u64, grow: f64) u64 {
+    if (size == 2048) {
+        if (b == 0) return 512;
+        if (b == 1) return 1024;
+        return legacyEndOf(b - 2, size, grow);
+    }
+    return legacyEndOf(b, size, grow);
 }
 
 /// The context bucket of a window whose last position is `last` (the first bucket ending past it).
@@ -100,6 +113,51 @@ pub fn bucketEnd(b: u32, size: u64, limit: u64, grow: f64) u64 {
 pub const Key = struct { rows: u32, ctx: u32, part: u8 = 0 };
 
 pub const Cache = gc.Cache(Key);
+
+/// Host programs outlive their window until an LRU miss. A split window shares one program across both graphs.
+pub fn Programs(comptime Program: type) type {
+    return struct {
+        const Self = @This();
+        const Entry = struct { arena: std.heap.ArenaAllocator, program: Program, used: u64 };
+
+        entries: std.AutoArrayHashMapUnmanaged(Key, Entry) = .empty,
+        tick: u64 = 0,
+        evicted: u64 = 0,
+
+        pub fn deinit(c: *Self, gpa: std.mem.Allocator) void {
+            for (c.entries.values()) |*e| e.arena.deinit();
+            c.entries.deinit(gpa);
+        }
+
+        /// Release the oldest before allocating the replacement. No previous window may still borrow its calls.
+        pub fn lookup(c: *Self, key: Key, max: u32, name: []const u8) ?Program {
+            c.tick += 1;
+            if (c.entries.getPtr(key)) |e| {
+                e.used = c.tick;
+                return e.program;
+            }
+            while (max != 0 and c.entries.count() >= max) {
+                const entries = c.entries.values();
+                var oldest: usize = 0;
+                for (entries, 0..) |e, i| {
+                    if (e.used < entries[oldest].used) oldest = i;
+                }
+                const victim = &entries[oldest];
+                c.evicted += 1;
+                if ((c.evicted & (c.evicted - 1)) == 0)
+                    std.log.scoped(.dsv41).info("{s} programs: eviction {d} ({d} held, max {d}), {d} calls, {d} arena bytes", .{ name, c.evicted, entries.len, max, victim.program.calls.len, victim.arena.queryCapacity() });
+                victim.arena.deinit();
+                c.entries.swapRemoveAt(oldest);
+            }
+            return null;
+        }
+
+        /// Only the arena's allocations escape emission, so the arena itself can move with its entry.
+        pub fn put(c: *Self, gpa: std.mem.Allocator, key: Key, arena: std.heap.ArenaAllocator, program: Program) !void {
+            try c.entries.putNoClobber(gpa, key, .{ .arena = arena, .program = program, .used = c.tick });
+        }
+    };
+}
 
 /// The window's start for emitting a graphed program: its end lands at the bucket's end (the indexer's NK).
 pub fn emitStart(n: u32, b: u32, s: Settings, limit: u64) i64 {
@@ -142,13 +200,33 @@ pub const Room = struct {
 /// The rule every graph cache asks (`room`): set once from the environment by the first cache made.
 pub var rule: ?Room = null;
 
-/// This rank's room for one more graph (true where /proc/meminfo cannot be read).
+pub const EvictHook = struct {
+    ctx: *anyopaque,
+    free: *const fn (*anyopaque) bool,
+};
+
+/// Low-memory reclamation hook (e.g. a retained 4K prefill workspace), run before refusing a graph or admission.
+pub var evict_low_memory: ?EvictHook = null;
+
+pub fn evictLowMemory() bool {
+    const h = evict_low_memory orelse return false;
+    return h.free(h.ctx);
+}
+
+/// This rank's room for one more graph (true if /proc/meminfo is unreadable); evicts retained workspace on pressure.
 pub fn room() bool {
+    return roomWith(memAvailableGiB);
+}
+
+pub fn roomWith(meter_fn: *const fn () ?f64) bool {
     const r = rule orelse blk: {
         rule = Room.fromEnv() catch Room{};
         break :blk rule.?;
     };
-    return r.fits(memAvailableGiB() orelse return true);
+    const avail = meter_fn() orelse return true;
+    if (r.fits(avail)) return true;
+    if (!evictLowMemory()) return false;
+    return r.fits(meter_fn() orelse return true);
 }
 
 /// MemAvailable now, in GiB, for a capture's measured cost (null: unknown).
@@ -356,25 +434,30 @@ pub const EngramStage = struct {
 
 // -- host tests ---------------------------------------------------------------------------------------------------
 
-test "graphs: context buckets as Python's (2,048 steps to 32K, then 1.25x rounded up to 2,048)" {
-    // _ends(2048, 1.25, ...) = 2048, 4096, ..., 32768, 40960, 51200, 65536, 81920, 102400, 129024, ...
-    const want = [_]u64{ 2048, 4096, 6144, 8192, 10240, 12288, 14336, 16384, 18432, 20480, 22528, 24576, 26624, 28672, 30720, 32768, 40960, 51200, 65536, 81920, 102400, 129024 };
+test "graphs: context buckets (512, 1024, then 2,048 steps to 32K, then 1.25x rounded up to 2,048)" {
+    const want = [_]u64{ 512, 1024, 2048, 4096, 6144, 8192, 10240, 12288, 14336, 16384, 18432, 20480, 22528, 24576, 26624, 28672, 30720, 32768, 40960, 51200, 65536, 81920, 102400, 129024 };
     for (want, 0..) |e, b| try std.testing.expectEqual(e, endOf(@intCast(b), 2048, 1.25));
     try std.testing.expectEqual(@as(u32, 0), bucketOf(0, 2048, 1.25));
-    try std.testing.expectEqual(@as(u32, 0), bucketOf(2047, 2048, 1.25));
-    try std.testing.expectEqual(@as(u32, 1), bucketOf(2048, 2048, 1.25));
-    try std.testing.expectEqual(@as(u32, 16), bucketOf(32768, 2048, 1.25));
-    try std.testing.expectEqual(@as(u32, 17), bucketOf(40960, 2048, 1.25));
-    try std.testing.expectEqual(@as(u64, 2047), bucketEnd(0, 2048, 1 << 20, 1.25));
-    try std.testing.expectEqual(@as(u64, 3999), bucketEnd(1, 2048, 4000, 1.25)); // capped at limit - 1
-    // grow 1: equal steps throughout
-    try std.testing.expectEqual(@as(u64, 2048 * 20), endOf(19, 2048, 1.0));
+    try std.testing.expectEqual(@as(u32, 0), bucketOf(511, 2048, 1.25));
+    try std.testing.expectEqual(@as(u32, 1), bucketOf(512, 2048, 1.25));
+    try std.testing.expectEqual(@as(u32, 1), bucketOf(1023, 2048, 1.25));
+    try std.testing.expectEqual(@as(u32, 2), bucketOf(1024, 2048, 1.25));
+    try std.testing.expectEqual(@as(u32, 2), bucketOf(2047, 2048, 1.25));
+    try std.testing.expectEqual(@as(u32, 3), bucketOf(2048, 2048, 1.25));
+    try std.testing.expectEqual(@as(u32, 18), bucketOf(32768, 2048, 1.25));
+    try std.testing.expectEqual(@as(u32, 19), bucketOf(40960, 2048, 1.25));
+    try std.testing.expectEqual(@as(u64, 511), bucketEnd(0, 2048, 1 << 20, 1.25));
+    try std.testing.expectEqual(@as(u64, 1023), bucketEnd(1, 2048, 1 << 20, 1.25));
+    try std.testing.expectEqual(@as(u64, 2047), bucketEnd(2, 2048, 1 << 20, 1.25));
+    try std.testing.expectEqual(@as(u64, 3999), bucketEnd(3, 2048, 4000, 1.25)); // capped at limit - 1
+    // grow 1: equal steps throughout (past 512/1024 sub-buckets)
+    try std.testing.expectEqual(@as(u64, 2048 * 20), endOf(21, 2048, 1.0));
 }
 
 test "graphs: emitted start puts the window's end at the bucket's end" {
     const s: Settings = .{};
-    // a 5-row window in bucket 0: rows end at 2047, so end = start + n = 2048, NK = 2048 / ratio
-    try std.testing.expectEqual(@as(i64, 2043), emitStart(5, 0, s, 1 << 20));
+    // a 5-row window in bucket 0: rows end at 511, so end = start + n = 512
+    try std.testing.expectEqual(@as(i64, 507), emitStart(5, 0, s, 1 << 20));
 }
 
 test "graphs: MemAvailable in GiB" {

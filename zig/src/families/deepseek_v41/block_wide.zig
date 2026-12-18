@@ -151,16 +151,49 @@ pub fn decode(e: *E, layer: ?u32, which: []const u8, mode: anytype, in_place: bo
     return mhc(e, layer, which, m, in_place, null, tap);
 }
 
+var rg_narrow4_cached: ?u32 = null;
+
+fn rgNarrow4Mask() u32 {
+    if (rg_narrow4_cached) |v| return v;
+    const v = @import("sys").environment.read(u32, "TF_DSV41_RG_NARROW4", 15) catch 15;
+    rg_narrow4_cached = v;
+    return v;
+}
+
 /// router_gemv config at `n` rows: (row tile, warps, experts a warp); past 16 rows the prefill config.
 pub fn routerCfg(n: i64) [3]i64 {
     if (n > cuda_rows) return .{ 16, 8, 2 };
+    if (n == 9) return .{ 9, 2, 0 };
+    if (n == 10) return .{ 10, 2, 0 };
+    if (n == 11 or n == 12) return .{ 12, 2, 0 };
     const t = std.math.ceilPowerOfTwo(u64, @intCast(n)) catch unreachable;
     return .{ @intCast(t), 2, 0 };
+}
+
+/// 0081: backbone/DSpark routerCfg with optional NW=4 bitmask (bit0=RT8, bit1=RT9, bit2=RT10, bit3=RT12, bit4=DSpark).
+pub fn routerCfgFor(n: i64, backbone: bool) [3]i64 {
+    var rc = routerCfg(n);
+    if (rc[2] != 0) return rc;
+    const mask = rgNarrow4Mask();
+    if (mask == 0 or (!backbone and (mask & 16) == 0)) return rc;
+    const bit: u32 = switch (rc[0]) {
+        8 => 1,
+        9 => 2,
+        10 => 4,
+        12 => 8,
+        else => 0,
+    };
+    if ((mask & bit) != 0) rc[1] = 4;
+    return rc;
 }
 
 test "wide rows: router config as router_gemv.config / row_tile" {
     try std.testing.expectEqual([3]i64{ 1, 2, 0 }, routerCfg(1));
     try std.testing.expectEqual([3]i64{ 8, 2, 0 }, routerCfg(5));
+    try std.testing.expectEqual([3]i64{ 9, 2, 0 }, routerCfg(9));
+    try std.testing.expectEqual([3]i64{ 10, 2, 0 }, routerCfg(10));
+    try std.testing.expectEqual([3]i64{ 12, 2, 0 }, routerCfg(11));
+    try std.testing.expectEqual([3]i64{ 12, 2, 0 }, routerCfg(12));
     try std.testing.expectEqual([3]i64{ 16, 2, 0 }, routerCfg(16));
     try std.testing.expectEqual([3]i64{ 16, 8, 2 }, routerCfg(17));
     try std.testing.expectEqual([3]i64{ 16, 8, 2 }, routerCfg(64));

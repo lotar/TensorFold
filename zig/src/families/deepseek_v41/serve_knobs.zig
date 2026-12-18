@@ -1,5 +1,6 @@
 //! The served engine knobs the Zig engine reads under their shared names; every rank reads the same environment.
 const std = @import("std");
+const dk = @import("dsv41_kernels");
 const quiet = @import("builtin").is_test; // a test's stderr is the build runner's channel
 
 const Config = @import("config.zig").Config;
@@ -98,6 +99,37 @@ pub fn streamRb(get: Get) !i64 {
 /// TF_DSV41_INDEX_BOUND (0 by default): decode windows' dense index scores as `_scores_b` (block.Options.index_bound).
 pub fn indexBound(get: Get) !bool {
     return @import("sys").environment.value(bool, "TF_DSV41_INDEX_BOUND", get("TF_DSV41_INDEX_BOUND"), false);
+}
+
+/// TF_DSV41_IDX_IOTA (unset / 0 off, 1 on, else refused): block_index.iotaSelects' layers skip their index scores.
+pub fn idxIota(get: Get) !bool {
+    const raw = std.mem.trim(u8, get("TF_DSV41_IDX_IOTA") orelse "0", " ");
+    if (std.mem.eql(u8, raw, "0")) return false;
+    if (std.mem.eql(u8, raw, "1")) return true;
+    if (!quiet) std.log.warn("TF_DSV41_IDX_IOTA={s}: 0 or 1", .{raw});
+    return error.BadKnob;
+}
+
+/// TF_DSV41_ROT_FOLD (unset / 0 off; bit 0 wo_a -> wo_b, bit 1 the merge -> wo_a): bit 2 (3c) refused until built
+pub fn rotFold(get: Get) !u3 {
+    const raw = std.mem.trim(u8, get("TF_DSV41_ROT_FOLD") orelse "0", " ");
+    const m = dk.dense.rotFoldMask(raw) catch null;
+    if (m) |v| if (v & ~rot_fold_built == 0) return v;
+    if (!quiet) std.log.warn("TF_DSV41_ROT_FOLD={s}: 0-3 (bit 0 wo_a -> wo_b, bit 1 attention -> wo_a; bit 2 reserved)", .{raw});
+    return error.BadKnob;
+}
+
+/// The TF_DSV41_ROT_FOLD bits this build implements: 3a (wo_a -> wo_b) and 3b (the attention merge -> wo_a).
+pub const rot_fold_built: u3 = 0b011;
+
+/// TF_DSV41_SHORT_IDX_SKIP (1 by default): skip decode indexer scoring/top-k when end <= ratio * index_topk.
+pub fn shortIdxSkip(get: Get) !bool {
+    return @import("sys").environment.value(bool, "TF_DSV41_SHORT_IDX_SKIP", get("TF_DSV41_SHORT_IDX_SKIP"), true);
+}
+
+/// TF_DSV41_L20_ID_CAND (1 by default): L20 identity-candidate fast path for ctx <= 16,384 + topk_b mode 4.
+pub fn l20IdCand(get: Get) !bool {
+    return @import("sys").environment.value(bool, "TF_DSV41_L20_ID_CAND", get("TF_DSV41_L20_ID_CAND"), true);
 }
 
 /// TF_DSV41_PREFETCH_AHEAD (0 by default): the next prompt segment's Engram reads before this one runs.

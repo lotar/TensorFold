@@ -92,6 +92,68 @@ pub fn dsCandidates(o: Ops, lg: u64, ld: usize, rows: usize, V: usize, k: usize,
     try o.go(f, .{ rows, 1, 1 }, 1024, 0, null, &a);
 }
 
+/// Parallel 2-stage DSpark candidates (parts=8 -> 40 CTAs at C=1, bit-identical to dsCandidates).
+pub fn dsCandidatesFast(o: Ops, lg: u64, ld: usize, rows: usize, V: usize, k: usize, id0: u32, scratch: u64, out: u64) !void {
+    const fp = o.f.ds_cands_part orelse return dsCandidates(o, lg, ld, rows, V, k, id0, out);
+    const fm = o.f.ds_cands_merge orelse return dsCandidates(o, lg, ld, rows, V, k, id0, out);
+    if (k < 1 or k > glue.ds_cands_max or V < 1) return error.Shape;
+    if (rows == 0) return;
+    const parts: usize = 8;
+    if (V < 4096 or parts * k > 1024 or scratch == 0) return dsCandidates(o, lg, ld, rows, V, k, id0, out);
+    var a1: cuda.Args = .{};
+    a1.add(lg);
+    a1.add(@as(i64, @intCast(ld)));
+    a1.add(@as(i32, @intCast(V)));
+    a1.add(@as(i32, @intCast(k)));
+    a1.add(@as(i32, @intCast(parts)));
+    a1.add(scratch);
+    try o.go(fp, .{ parts, rows, 1 }, 256, 0, null, &a1);
+    var a2: cuda.Args = .{};
+    a2.add(lg);
+    a2.add(@as(i64, @intCast(ld)));
+    a2.add(@as(i32, @intCast(V)));
+    a2.add(@as(i32, @intCast(k)));
+    a2.add(@as(i32, @intCast(id0)));
+    a2.add(@as(i32, @intCast(parts)));
+    a2.add(scratch);
+    a2.add(out);
+    try o.go(fm, .{ rows, 1, 1 }, 512, 0, null, &a2);
+}
+
+/// Parallel 2-stage DSpark candidates with 6A first-position Markov rescue (0043).
+pub fn dsCandidatesFastMarkov(o: Ops, lg: u64, ld: usize, rows: usize, V: usize, k: usize, id0: u32, scratch: u64, out: u64, row_ids: u64, noise_tok: u32, vocab: u32, w1: u64, w2: u64, markov_rank: u32) !void {
+    const fp = o.f.ds_cands_part orelse return dsCandidatesFast(o, lg, ld, rows, V, k, id0, scratch, out);
+    const fm = o.f.ds_cands_merge_markov orelse return dsCandidatesFast(o, lg, ld, rows, V, k, id0, scratch, out);
+    if (k < 1 or k > glue.ds_cands_max or V < 1) return error.Shape;
+    if (rows == 0) return;
+    const parts: usize = 8;
+    if (V < 4096 or parts * k > 1024 or scratch == 0) return dsCandidatesFast(o, lg, ld, rows, V, k, id0, scratch, out);
+    var a1: cuda.Args = .{};
+    a1.add(lg);
+    a1.add(@as(i64, @intCast(ld)));
+    a1.add(@as(c_int, @intCast(V)));
+    a1.add(@as(c_int, @intCast(k)));
+    a1.add(@as(c_int, @intCast(parts)));
+    a1.add(scratch);
+    try o.go(fp, .{ parts, rows, 1 }, 256, 0, null, &a1);
+    var a2: cuda.Args = .{};
+    a2.add(lg);
+    a2.add(@as(i64, @intCast(ld)));
+    a2.add(@as(c_int, @intCast(V)));
+    a2.add(@as(c_int, @intCast(k)));
+    a2.add(@as(c_int, @intCast(id0)));
+    a2.add(@as(c_int, @intCast(parts)));
+    a2.add(scratch);
+    a2.add(out);
+    a2.add(row_ids);
+    a2.add(@as(c_int, @intCast(noise_tok)));
+    a2.add(@as(c_int, @intCast(vocab)));
+    a2.add(w1);
+    a2.add(w2);
+    a2.add(@as(c_int, @intCast(markov_rank)));
+    try o.go(fm, .{ rows, 1, 1 }, 512, 0, null, &a2);
+}
+
 /// DSpark's one-slot statics from the device pick `pick` into "w.ds.i64" / "w.ds.i32" at offsets `off`.
 pub fn dsStage(o: Ops, pick: u64, nw: usize, s64: u64, s32: u64, n: usize, W: usize, ring: usize, valid: u64, noise: u32, off: [6]i64) !void {
     const f = o.f.ds_stage orelse return error.Unsupported;
@@ -329,4 +391,19 @@ pub fn carry(o: Ops, src: u64, ld: usize, accepted: u64, row: usize, cols: usize
     a.add(@as(c_int, @intCast(cols)));
     a.add(out);
     try o.glueGo(.carry, cols, &a);
+}
+
+/// Short-context exact visible-prefix selection (0050): sel[r, j] = j < nvis ? j : -1, cnt[r] = nvis.
+pub fn iotaVis(o: Ops, sel: u64, cnt: u64, pos64: u64, rows: usize, K: usize, ratio: u32) !void {
+    const f = o.f.iota_vis orelse return error.Unsupported;
+    if (rows == 0) return;
+    if (ratio < 1 or K < 1) return error.Shape;
+    var a: cuda.Args = .{};
+    a.add(sel);
+    a.add(cnt);
+    a.add(pos64);
+    a.add(@as(c_int, @intCast(rows)));
+    a.add(@as(c_int, @intCast(K)));
+    a.add(@as(c_int, @intCast(ratio)));
+    try o.go(f, .{ rows, 1, 1 }, 256, 0, null, &a);
 }

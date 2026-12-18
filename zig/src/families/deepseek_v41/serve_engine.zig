@@ -71,7 +71,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         problem.* = model.asset_names.unset;
         return null;
     };
-    const s = Served.open(gpa, io, o.dir, assets, o.drafts, o.context, o.prompt_cache_gib) catch |e| {
+    const s = Served.open(gpa, io, o.dir, assets, o.drafts, o.context, o.prompt_cache_gib, o.vision) catch |e| {
         problem.* = try std.fmt.allocPrint(a, "the DeepSeek-V4.1 CUDA engine cannot load {s} ({s})", .{ o.dir, @errorName(e) });
         return null;
     };
@@ -91,6 +91,8 @@ pub const Served = struct {
     core: lanes.Engine,
     host: api.LaneHost,
     rec: Recorder,
+    vision_native: ?@import("vision_native.zig").Native = null,
+    vision_engine: ?@import("vision_engine.zig").Engine = null,
     /// TF_DSV41_PHASES (phases.zig): the round's phases around the target and the pass
     phases: ?*ph.Phases = null,
     tt: timed.TimedTarget = undefined,
@@ -101,12 +103,12 @@ pub const Served = struct {
     lookup: ?*lookup.Planner = null,
 
     /// Rank 0's engine over a loaded model (`drafts`: DSpark's pass, else serial windows through the same lanes).
-    pub fn open(gpa: Allocator, io: std.Io, dir: []const u8, assets: []const u8, drafts: bool, context: ?i64, prompt_cache_gib: ?f64) !*Served {
-        return openBound(gpa, io, dir, assets, drafts, context, prompt_cache_gib, null);
+    pub fn open(gpa: Allocator, io: std.Io, dir: []const u8, assets: []const u8, drafts: bool, context: ?i64, prompt_cache_gib: ?f64, vision: ?api.VisionOpen) !*Served {
+        return openBound(gpa, io, dir, assets, drafts, context, prompt_cache_gib, null, vision);
     }
 
-    pub fn openBound(gpa: Allocator, io: std.Io, dir: []const u8, assets: []const u8, drafts: bool, context: ?i64, prompt_cache_gib: ?f64, bound: ?*const @import("core").checkpoint_identity.Bound) !*Served {
-        const m = try model.Model.open(gpa, io, dir, assets, .{ .drafts = drafts, .own_prefill = (try model.ownPrefillEnv()), .layers = try model.layersEnv(gpa), .prompt_cache_gib = prompt_cache_gib, .bound = bound });
+    pub fn openBound(gpa: Allocator, io: std.Io, dir: []const u8, assets: []const u8, drafts: bool, context: ?i64, prompt_cache_gib: ?f64, bound: ?*const @import("core").checkpoint_identity.Bound, vision: ?api.VisionOpen) !*Served {
+        const m = try model.Model.open(gpa, io, dir, assets, .{ .drafts = drafts, .own_prefill = (try model.ownPrefillEnv()), .layers = try model.layersEnv(gpa), .prompt_cache_gib = prompt_cache_gib, .bound = bound, .vision = vision });
         errdefer m.close();
         if (m.rank() != 0) return error.NotRankZero; // the other ranks run `tf-dsv41 follow`
         const s = try gpa.create(Served);
@@ -115,6 +117,10 @@ pub const Served = struct {
         s.io = io;
         s.m = m;
         s.nd = .{};
+        s.vision_native = null;
+        s.vision_engine = null;
+        errdefer if (s.vision_native) |*v| v.deinit();
+        errdefer if (s.vision_engine) |*v| v.deinit();
         // draft pricing: the cached calibration and depth knobs (TF_DSV41_CALIB=measure: timed now, stored)
         const knobs = calib_env.Knobs.fromEnv();
         const want: calib_env.Shape = .{ .slots = m.slots, .world = m.f.comm.world(), .dspark = m.pass != null, .context = @intCast(@min(context orelse m.f.opts.limit, m.f.opts.limit)) };
@@ -150,10 +156,16 @@ pub const Served = struct {
         const dsettings = try calib_env.bootDepthSettings(&calib_env.env, forward_rows, @min(forward_rows, gs.rows_max), gs.on, trees.siblings);
         // Only rank 0 allocates; its explicit row plans keep every TP follower on the same windows.
         const lane_alloc = try @import("sys").environment.read(bool, "TF_DSV41_LANE_ALLOC", false);
-        s.x = try ln.Lanes.init(gpa, tgt, pass, s.costs, .{ .shape = gate_lanes.shapeOf(&m.f), .slots = m.slots, .step_rows = m.gt.prefill_rows, .siblings = trees.siblings, .sib_rows = trees.sib_rows, .dup = trees.dup, .depth = dsettings, .lane_alloc = lane_alloc, .spec = if (m.pass != null) try spec.Settings.fromEnv() else .{} });
+        const copy_policy = try @import("draft/copy_policy.zig").Settings.fromEnv(&calib_env.env);
+        const ls = copy_policy.lookup(m.pass != null, try lookup.Settings.fromEnv());
+        const copy_first_env = try @import("sys").environment.read(bool, "TF_DSV41_COPY_FIRST", false);
+        const copy_first = copy_first_env and ls.plan and ls.lookup;
+        s.x = try ln.Lanes.init(gpa, tgt, pass, s.costs, .{ .shape = gate_lanes.shapeOf(&m.f), .slots = m.slots, .step_rows = m.gt.prefill_rows, .siblings = trees.siblings, .sib_rows = trees.sib_rows, .dup = trees.dup, .depth = dsettings, .lane_alloc = lane_alloc, .copy_first = copy_first, .spec = if (m.pass != null) try spec.Settings.fromEnv() else .{} });
         s.arena = std.heap.ArenaAllocator.init(gpa);
         const slot_cap: u32 = if (s.x.policy.depth.set.hybrid.enabled) @intCast(s.x.policy.depth.set.hybrid.max_rows) else 16;
-        s.cfg = try lanes.Config.init(gpa, try s.x.model(s.arena.allocator(), 64), slot_cap, slot_cap - 1);
+        var lane_model = try s.x.model(s.arena.allocator(), 64);
+        copy_policy.apply(m.pass != null, &lane_model);
+        s.cfg = try lanes.Config.init(gpa, lane_model, slot_cap, slot_cap - 1);
         s.x.policy.depth.forward_rows = if (m.rows) |b| b.cap else 16;
         // Table pricing keeps HTTP == CLI replay; lane allocation and TF_DSV41_DRAFT_TIMED enable live timing.
         s.cfg.timed = lane_alloc or try @import("sys").environment.read(bool, "TF_DSV41_DRAFT_TIMED", false);
@@ -193,16 +205,33 @@ pub const Served = struct {
         } else std.log.info("dsv41 rounds: whole prompts at admission (TF_DSV41_PREFILL_PIECES=1: the reference server's pieces between decode rounds)", .{});
         logStartup(m, if (s.sched) |sh| sh.p.s.floor != null else false);
         s.lookup = null;
-        const ls = try lookup.Settings.fromEnv();
+        if (copy_policy.suppressed(m.pass != null)) std.log.info("dsv41 copies: disabled beside the loaded draft head", .{});
+        const pred_on = try @import("sys").environment.read(bool, "TF_DSV41_PREDICTION", false);
+        const pred_max = try @import("sys").environment.read(u32, "TF_DSV41_PREDICTION_MAX", 65536);
         if (ls.plan) {
             const pl = try gpa.create(lookup.Planner);
             pl.* = lookup.Planner.init(ls, &s.x.policy.depth.costs, m.pass != null);
             s.lookup = pl;
-            s.host.proposers = .{ .ctx = pl, .make = makeLookup, .free = freeLookup };
-            std.log.info("dsv41 lookup: Python's priced plan (min match {d}, up to {d} rows{s}{s})", .{ ls.min_match, ls.max_rows, if (ls.copy_drafter) ", copy drafter" else "", if (ls.lookup) "" else ", lookup off" });
+            s.host.proposers = .{
+                .ctx = pl,
+                .make = makeLookup,
+                .make_with_prediction = if (pred_on and ls.lookup) makeLookupWithPrediction else null,
+                .free = freeLookup,
+            };
+            s.host.info_.prediction = pred_on and ls.lookup;
+            s.host.info_.prediction_max = pred_max;
+            std.log.info("dsv41 lookup: Python's priced plan (min match {d}, up to {d} rows{s}{s}{s}{s})", .{ ls.min_match, ls.max_rows, if (ls.copy_drafter) ", copy drafter" else "", if (copy_first) ", copy-first" else "", if (pred_on and ls.lookup) ", prediction" else "", if (ls.lookup) "" else ", lookup off" });
+        } else if (pred_on) {
+            std.log.warn("dsv41 prediction: TF_DSV41_PREDICTION=1 requires TF_DSV41_COPY_DRAFTER=1 or TF_DSV41_LOOKUP_PLAN=1; disabled", .{});
         }
+        var inner = s.host.engine();
+        if (m.vision_config) |v| {
+            s.vision_native = try @import("vision_native.zig").Native.init(gpa, io, v.settings, v.limits);
+            s.vision_engine = .{ .gpa = gpa, .io = io, .inner = inner, .native = &s.vision_native.?, .rows = @ptrCast(@alignCast(m.f.vision orelse return error.MissingVisionTower)) };
+            inner = s.vision_engine.?.engine();
+        }
+        s.rec = Recorder.init(gpa, io, inner);
         try s.host.start();
-        s.rec = Recorder.init(gpa, io, s.host.engine());
         return s;
     }
 
@@ -250,6 +279,14 @@ pub const Served = struct {
         return x.proposer();
     }
 
+    fn makeLookupWithPrediction(ctx: *anyopaque, gpa: Allocator, prompt: []const u32, prediction: []const u32, eos: []const u32) anyerror!lanes.proposer.Proposer {
+        const pl: *const lookup.Planner = @ptrCast(@alignCast(ctx));
+        const x = try gpa.create(lookup.Proposer);
+        errdefer gpa.destroy(x);
+        x.* = try lookup.Proposer.initWithPrediction(pl, gpa, prompt, prediction, eos);
+        return x.proposer();
+    }
+
     fn freeLookup(_: *anyopaque, p: lanes.proposer.Proposer) void {
         const x: *lookup.Proposer = @ptrCast(@alignCast(p.ptr));
         const gpa = x.req.index.gpa;
@@ -267,6 +304,10 @@ pub const Served = struct {
         const s: *Served = @ptrCast(@alignCast(ctx));
         const gpa = s.gpa;
         s.host.stop();
+        s.m.ctx.synchronize() catch |err| {
+            if (!quiet) std.log.err("DeepSeek close retained serving owners after GPU drain failed ({t})", .{err});
+            return;
+        };
         if (s.lookup) |pl| gpa.destroy(pl);
         if (s.sched) |sh| {
             s.m.gt.settleReleases();
@@ -280,6 +321,8 @@ pub const Served = struct {
             gpa.destroy(x);
         }
         s.rec.deinit();
+        if (s.vision_engine) |*v| v.deinit();
+        if (s.vision_native) |*v| v.deinit();
         s.core.deinit();
         s.cfg.deinit(gpa);
         s.arena.deinit();

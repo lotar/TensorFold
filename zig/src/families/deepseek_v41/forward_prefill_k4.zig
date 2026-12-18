@@ -1,6 +1,7 @@
 //! The prefill's own workspace (TF_DSV41_PF_4K / _PF_TBO): plan, agreement, acquire, release.
 
 const std = @import("std");
+const scratch = @import("prefill_scratch.zig");
 const quiet = @import("builtin").is_test; // a test's stderr is the build runner's channel
 const cuda = @import("cuda");
 const calls = @import("block_calls.zig");
@@ -59,7 +60,7 @@ pub fn planWorkspace(f: *Forward, wp: *buffers.Plan, rows: u32, layers: []const 
     if (replay and f.opts.pf_tbo and rows >= 2 * block_prefill.tbo_min) {
         const enc = try encoderLayers(f, layers);
         const k4 = pf.state(f).k4;
-        var op = if (k4) k4Options(image_opts.planOptions(f)) else image_opts.planOptions(f);
+        var op = if (k4) k4Options(image_opts.runOptions(f)) else image_opts.runOptions(f);
         if (op.image_rows != 0) {
             op.image_rows = 0;
             op.image_keep = false;
@@ -99,7 +100,7 @@ pub fn workspaceBytes(f: *Forward, rows: u32) !u64 {
         var keep: block_prefill.Keep = .empty;
         try k4Trim(la.allocator(), &wp, &fp, &keep);
     }
-    return planBytes(&wp);
+    return scratch.Layout.init(&wp, scratch.enabled(f.opts.pf_tbo)).bytes;
 }
 
 pub fn planBytes(wp: *const buffers.Plan) u64 {
@@ -120,6 +121,9 @@ pub const K4 = struct {
     keep: block_prefill.Keep = .empty,
     buf: ?cuda.DeviceBuffer = null,
     ready: bool = false,
+    evicted: bool = false,
+    in_use: bool = false,
+    alias: bool = false,
     bytes: u64 = 0,
     allocs: u64 = 0,
     releases: u64 = 0,
@@ -137,16 +141,23 @@ pub fn segmentRows(f: *const Forward) usize {
 /// Whether this prompt call may use the workspace, agreed by every rank; no: 2,048-row segments, same bits, logged.
 pub fn wsAgreed(f: *Forward) !bool {
     const st = pf.state(f);
-    const ws = &st.k4ws;
-    if (ws.buf != null) return true;
-    const pl = ws.plan orelse return false;
-    const bytes = planBytes(&pl);
-    const hard = (try wsFloorGiB());
-    const avail = graphs.memAvailableGiB();
-    const left = if (avail) |v| v - @as(f64, @floatFromInt(bytes)) / (1 << 30) else hard;
+    if (st.k4ws.plan == null) return false;
     if (st.agreement == null) st.agreement = try graphs.Agreement.init(f.runner.d, f.comm, f.runner.stream);
-    const ok = try st.agreement.?.agree().all(st.agreement.?.agree().ctx, left >= hard);
+    return wsAgreedWith(f, graphs.memAvailableGiB(), try wsFloorGiB(), st.agreement.?.agree());
+}
+
+/// Collective room check for `wsAgreed`: re-checks memory even when `ws.buf` is retained, freeing it if any rank fails.
+pub fn wsAgreedWith(f: *Forward, avail: ?f64, hard: f64, ag: graphs.gc.Agree) !bool {
+    const st = pf.state(f);
+    const ws = &st.k4ws;
+    const pl = ws.plan orelse return false;
+    const bytes = scratch.Layout.init(&pl, ws.alias).bytes;
+    const need_gib: f64 = if (ws.buf != null) 0 else @as(f64, @floatFromInt(bytes)) / (1 << 30);
+    const left = if (avail) |v| v - need_gib else hard;
+    const ok = try ag.all(ag.ctx, left >= hard);
     if (!ok) {
+        if (ws.buf != null) try k4FreeNow(f);
+        ws.evicted = false;
         st.ws_fallbacks += 1;
         if (st.ws_fallbacks <= 4 or st.ws_fallbacks % 64 == 0)
             if (!quiet) log.warn("prefill workspace: {d} MiB does not fit on every rank (rank {d}: {d:.2} GiB MemAvailable leaves {d:.2}, floor {d:.1} GiB, TF_DSV41_PF_WS_FLOOR_GIB): this prompt piece runs 2,048-row segments (fallback {d})", .{ bytes >> 20, f.comm.rank(), avail orelse -1, left, hard, st.ws_fallbacks });
@@ -192,12 +203,20 @@ pub fn wsArg(a: std.mem.Allocator, x: calls.Arg) !calls.Arg {
     }
 }
 
+/// Validate the actual segment before acquiring or reusing its workspace; smaller segments use the forward's roles.
+pub fn acquireSegment(f: *Forward, big: bool, cs: []const calls.Call) !void {
+    if (!big) return;
+    if (pf.state(f).k4ws.alias) try scratch.validate(cs);
+    try k4Acquire(f);
+}
+
 /// The workspace's roles bound to one fresh zeroed allocation (the first 4K segment of a prompt).
 pub fn k4Acquire(f: *Forward) !void {
     const ws = &pf.state(f).k4ws;
     if (ws.ready) return;
     const pl = ws.plan orelse return error.Unbound;
-    const total = planBytes(&pl);
+    var layout = scratch.Layout.init(&pl, ws.alias);
+    const total = layout.bytes;
     // the room was agreed first (wsAgreed): every rank fits the workspace above the hard floor
     const t0 = nowMs();
     if (ws.buf != null) try f.runner.stream.synchronize();
@@ -211,14 +230,13 @@ pub fn k4Acquire(f: *Forward) !void {
         if (std.mem.indexOf(u8, k, K4.tag) != null) f.runner.forget(k);
     };
     try b.fill8(0, null);
-    var at: u64 = 0;
     for (pl.sizes.keys(), pl.sizes.values()) |k, v| {
         if (std.mem.indexOf(u8, k, K4.tag) == null) continue;
-        try f.runner.external(k, b.ptr + at);
-        at += std.mem.alignForward(u64, v, 256);
+        try f.runner.external(k, b.ptr + layout.next(k, v));
     }
     try f.runner.stream.synchronize();
     ws.ready = true;
+    ws.evicted = false;
     const ms = nowMs() - t0;
     if (ws.allocs <= 4 or ws.allocs % 64 == 0) log.info("prefill 4K: rank {d}: workspace {d} MiB allocated and zeroed in {d:.1} ms (prompt {d}), held while the prompt prefills", .{ f.comm.rank(), total >> 20, ms, ws.allocs });
 }
@@ -239,8 +257,64 @@ pub fn hardFloorGiB() !f64 {
     return @import("kv").budget.hardFloorGiB();
 }
 
-/// The workspace back (a prompt's CED finish: no 4K segment runs until the next prompt's first).
+/// TF_DSV41_PF_WS_RETAIN_FLOOR_GIB: MemAvailable every rank needs after a prompt to retain the 4K workspace.
+pub fn retainFloorGiB() !f64 {
+    return @import("kv").budget.workspaceRetainFloorGiB();
+}
+
+pub fn registerEvict(f: *Forward) void {
+    graphs.evict_low_memory = .{ .ctx = f, .free = k4EvictFn };
+}
+
+pub fn unregisterEvict(f: *Forward) void {
+    if (graphs.evict_low_memory) |h| {
+        if (h.ctx == @as(*anyopaque, f)) graphs.evict_low_memory = null;
+    }
+}
+
+fn k4EvictFn(ctx: *anyopaque) bool {
+    const f: *Forward = @ptrCast(@alignCast(ctx));
+    return k4Evict(f);
+}
+
+/// Unilaterally release a retained, idle 4K workspace on this rank under memory pressure (graphs / admission).
+pub fn k4Evict(f: *Forward) bool {
+    if (f.prefill_state == null) return false;
+    const ws = &pf.state(f).k4ws;
+    if (ws.buf == null or ws.in_use) return false;
+    k4FreeNow(f) catch return false;
+    ws.evicted = true;
+    return true;
+}
+
+/// Whether every rank stays above `floor_gib` while holding the workspace (`buf_live` must be true on every rank).
+pub fn keepAboveFloor(buf_live: bool, avail_gib: ?f64, floor_gib: f64, ag: graphs.gc.Agree) !bool {
+    return ag.all(ag.ctx, buf_live and (avail_gib orelse 0) >= floor_gib);
+}
+
+/// The workspace back (a prompt's CED finish: retain above retainFloorGiB when every rank agrees, else free).
 pub fn k4Release(f: *Forward) !void {
+    pf.state(f).lm.releaseBuffers();
+    const st = pf.state(f);
+    if (st.k4ws.buf == null and !st.k4ws.evicted) return;
+    const ag: ?graphs.gc.Agree = if (st.agreement) |*a| a.agree() else null;
+    return k4ReleaseWith(f, graphs.memAvailableGiB(), try retainFloorGiB(), ag);
+}
+
+/// Testable core of `k4Release`: every rank with `buf != null or evicted` enters `ag` alike, preventing TP drift.
+pub fn k4ReleaseWith(f: *Forward, avail_gib: ?f64, floor_gib: f64, ag: ?graphs.gc.Agree) !void {
+    const ws = &pf.state(f).k4ws;
+    if (ws.buf == null and !ws.evicted) return;
+    if (ag) |a| {
+        if (try keepAboveFloor(ws.buf != null, avail_gib, floor_gib, a)) return;
+    }
+    if (ws.buf != null) try k4FreeNow(f);
+    ws.evicted = false;
+}
+
+/// Unconditionally synchronize, unbind, and free the 4K workspace and its exchange/engram staging buffers.
+pub fn k4FreeNow(f: *Forward) !void {
+    pf.state(f).lm.releaseBuffers();
     const ws = &pf.state(f).k4ws;
     var b = ws.buf orelse return;
     try f.runner.stream.synchronize();
@@ -251,10 +325,11 @@ pub fn k4Release(f: *Forward) !void {
     b.free();
     ws.buf = null;
     ws.ready = false;
+    ws.evicted = false;
     // the prefill -> decode handoff: the row graphs' memory floor right after the free (first prompts, then every 64th)
     ws.releases += 1;
     if (ws.releases <= 4 or ws.releases % 64 == 0)
-        log.info("prefill 4K: rank {d}: workspace {d} MiB freed at the prompt's end (release {d}); MemAvailable {d:.2} -> {d:.2} GiB", .{ f.comm.rank(), ws.bytes >> 20, ws.releases, before orelse -1, graphs.memAvailableGiB() orelse -1 });
+        log.info("prefill 4K: rank {d}: workspace {d} MiB freed (release {d}); MemAvailable {d:.2} -> {d:.2} GiB", .{ f.comm.rank(), ws.bytes >> 20, ws.releases, before orelse -1, graphs.memAvailableGiB() orelse -1 });
     if (ws.send) |*x| x.free();
     if (ws.gathered) |*x| x.free();
     ws.send = null;

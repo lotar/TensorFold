@@ -28,6 +28,7 @@ pub const Settings = struct {
     sampled_cal: bool = false, // TF_DSV41_SAMPLED_CAL: separate greedy (T=0) and sampled (T>0) calibration
     forespark: bool = false, // TF_DSV41_FORESPARK: bucket-aware work-conserving fractional joint allocator
     hybrid: hybrid_spark.Settings = .{}, // TF_DSV41_HYBRID_SPARK: opt-in 32/64-row post-MTP copy tail
+    overhead_ms: f64 = 0.0, // TF_DSV41_DEPTH_OVERHEAD_MS: a round unmodelled ms in its rate
 };
 
 /// [E(0) .. E(len)]: tokens a round verifying k drafts commits on average, into `out` (len + 1).
@@ -84,11 +85,12 @@ pub const Ring = struct {
     }
 };
 
-const First = struct { token: u32, p: f64 };
+const First = struct { token: u32, p: f64, m: f64 = -1.0 };
 
 pub const Slot = struct {
     rounds: Ring = .{},
     used: [max_slot_rows]f64 = undefined, // this window's confidences
+    used_margin: [max_slot_rows]f64 = @splat(-1.0), // coupled-Gumbel margins for this window
     used_len: usize = 0,
     drafted: bool = false,
     sampled: bool = false,
@@ -99,8 +101,15 @@ pub const Slot = struct {
     ms: ?f64 = null, // a tree round's modelled ms
 
     fn use(st: *Slot, conf: []const f64) void {
+        st.useWithMargin(conf, &.{});
+    }
+
+    fn useWithMargin(st: *Slot, conf: []const f64, margins: []const f64) void {
         st.used_len = @min(conf.len, max_slot_rows);
         @memcpy(st.used[0..st.used_len], conf[0..st.used_len]);
+        @memset(st.used_margin[0..st.used_len], -1.0);
+        const ml = @min(margins.len, st.used_len);
+        @memcpy(st.used_margin[0..ml], margins[0..ml]);
     }
 };
 
@@ -175,7 +184,12 @@ pub const Depth = struct {
             const s = st.rounds.sums();
             return s.tokens / s.ms;
         }
-        return 2.0 / (d.costs.windowMs(2) + d.costs.draft);
+        return 2.0 / d.overhead(d.costs.windowMs(2) + d.costs.draft);
+    }
+
+    /// `ms` with the fixed round overhead added (off: `ms` itself, the same bits).
+    fn overhead(d: *const Depth, ms: f64) f64 {
+        return if (d.set.overhead_ms > 0.0) ms + d.set.overhead_ms else ms;
     }
 
     fn least(d: *const Depth, alone: bool, first: ?u32) usize {
@@ -189,6 +203,10 @@ pub const Depth = struct {
 
     /// `choose` parameterized by whether the slot's sampling regime is stochastic (T>0).
     pub fn chooseFor(d: *Depth, slot: u32, conf: []const f64, most: usize, alone: bool, first: ?u32, is_sampled: bool) !usize {
+        return d.chooseForMargin(slot, conf, &.{}, most, alone, first, is_sampled);
+    }
+
+    pub fn chooseForMargin(d: *Depth, slot: u32, conf: []const f64, margins: []const f64, most: usize, alone: bool, first: ?u32, is_sampled: bool) !usize {
         const top = @min(@min(most, conf.len), d.set.cap);
         const st = try d.state(slot);
         st.first = null;
@@ -204,22 +222,25 @@ pub const Depth = struct {
         if (d.set.mode == .cost) {
             const cal = d.calForConst(is_sampled);
             var qs: [max_slot_rows]f64 = undefined;
-            for (conf[0..top], qs[0..top], 0..) |p, *q, j| q.* = cal.q(j, p);
+            for (conf[0..top], qs[0..top], 0..) |p, *q, j| {
+                const m: f64 = if (is_sampled and j < margins.len) margins[j] else -1.0;
+                q.* = cal.qWithMargin(j, p, m);
+            }
             const lo = d.least(alone, first);
             const r = try d.rate(slot);
             k = @max(lo, @min(bestK(qs[0..top], d.costs.verify, r, lo).k, top));
             st.q1 = qs[0];
-            if (k == 0) st.first = .{ .token = first.?, .p = conf[0] };
+            if (k == 0) st.first = .{ .token = first.?, .p = conf[0], .m = if (is_sampled and margins.len > 0) margins[0] else -1.0 };
         }
-        st.use(conf[0..k]);
+        st.useWithMargin(conf[0..k], if (is_sampled) margins else &.{});
         st.drafted = true;
         return k;
     }
 
     /// Modelled ms of a round: its window of `rows` total rows, each further window's overhead, the pass.
     pub fn roundMs(d: *const Depth, rows: u64, windows: u64, drafted: bool) f64 {
-        return d.costs.rowsMs(@intCast(rows)) + d.costs.slot * @as(f64, @floatFromInt(windows -| 1)) +
-            (if (drafted) d.costs.draft else 0.0) + (if (d.set.joint == 2) d.set.host_ms else 0.0);
+        return d.overhead(d.costs.rowsMs(@intCast(rows)) + d.costs.slot * @as(f64, @floatFromInt(windows -| 1)) +
+            (if (drafted) d.costs.draft else 0.0) + (if (d.set.joint == 2) d.set.host_ms else 0.0));
     }
 
     /// The open round's commits -> one (tokens, modelled ms) of the aggregate rate by its windows.
@@ -256,7 +277,7 @@ pub const Depth = struct {
         return st.rounds.sums().tokens / @as(f64, @floatFromInt(st.rounds.len));
     }
 
-    pub const Ask = struct { slot: u32, conf: []const f64, most: usize, first: ?u32 = null, position: u64 = std.math.maxInt(u64), sampled: bool = false };
+    pub const Ask = struct { slot: u32, conf: []const f64, margin: []const f64 = &.{}, most: usize, first: ?u32 = null, position: u64 = std.math.maxInt(u64), sampled: bool = false };
 
     fn eligible(d: *Depth, a: Ask) !bool {
         const st = try d.state(a.slot);
@@ -296,7 +317,10 @@ pub const Depth = struct {
             const active = try d.expandable(a, k);
             const top = if (active) top_available else k;
             const cal = d.calForConst(a.sampled);
-            for (a.conf[0..top], q[0..top], 0..) |p, *out, j| out.* = cal.q(j, p);
+            for (a.conf[0..top], q[0..top], 0..) |p, *out, j| {
+                const m: f64 = if (a.sampled and j < a.margin.len) a.margin[j] else -1.0;
+                out.* = cal.qWithMargin(j, p, m);
+            }
             s.* = .{ .qs = q[0..top], .least = k, .top = top };
         }
         const n = asks.len + other_windows;
@@ -305,7 +329,7 @@ pub const Depth = struct {
         if (added == 0) return;
         d.expanded_rounds += 1;
         d.expanded_rows += added;
-        for (asks, ks) |a, k| (try d.state(a.slot)).use(a.conf[0..k]);
+        for (asks, ks) |a, k| (try d.state(a.slot)).useWithMargin(a.conf[0..k], if (a.sampled) a.margin else &.{});
     }
 
     /// Every DSpark slot's k of one round, together; `others`: rows of the round's other windows. Writes `ks`.
@@ -313,7 +337,7 @@ pub const Depth = struct {
         d.close();
         const alone = (alone_in orelse (asks.len == 1 and other_windows == 0)) and asks.len == 1 and other_windows == 0;
         if (d.set.joint == 0 or d.set.mode == .static or alone or asks.len + other_windows <= 1) {
-            for (asks, ks) |a, *k| k.* = try d.chooseFor(a.slot, a.conf, a.most, alone, a.first, a.sampled);
+            for (asks, ks) |a, *k| k.* = try d.chooseForMargin(a.slot, a.conf, a.margin, a.most, alone, a.first, a.sampled);
             // Exact-row single windows have no paid padding to spend.
             return;
         }
@@ -333,7 +357,10 @@ pub const Depth = struct {
             st.ms = null;
             st.sampled = a.sampled;
             const cal = d.calForConst(a.sampled);
-            for (a.conf[0..t.*], qb[0..t.*], 0..) |p, *q, j| q.* = cal.q(j, p);
+            for (a.conf[0..t.*], qb[0..t.*], 0..) |p, *q, j| {
+                const m: f64 = if (a.sampled and j < a.margin.len) a.margin[j] else -1.0;
+                q.* = cal.qWithMargin(j, p, m);
+            }
             st.q1 = if (t.* > 0) qb[0] else null;
             const allow_zero = (two or forespark) and d.set.skip and a.first != null;
             s.* = .{ .qs = qb[0..t.*], .least = if (t.* == 0 or allow_zero) 0 else 1, .top = t.* };
@@ -361,10 +388,10 @@ pub const Depth = struct {
         var zero: u64 = 0;
         for (asks, ks, tops) |a, k, t| {
             const st = try d.state(a.slot);
-            st.use(a.conf[0..k]);
+            st.useWithMargin(a.conf[0..k], if (a.sampled) a.margin else &.{});
             st.drafted = t > 0;
             if (k == 0 and t > 0) {
-                st.first = .{ .token = a.first.?, .p = a.conf[0] };
+                st.first = .{ .token = a.first.?, .p = a.conf[0], .m = if (a.sampled and a.margin.len > 0) a.margin[0] else -1.0 };
                 zero += 1;
             }
             rows += 1 + k;
@@ -419,14 +446,16 @@ pub const Depth = struct {
         const got: f64 = @floatFromInt(tokens orelse keep);
         try d.acc.append(d.gpa, .{ .slot = slot, .tokens = got, .rows = rows, .drafted = st.drafted });
         if (st.drafted) {
-            const used = st.used[0..@min(st.used_len, rows -| 1)];
-            d.calFor(st.sampled).record(used, keep);
+            const ul = @min(st.used_len, rows -| 1);
+            const used = st.used[0..ul];
+            const used_m = st.used_margin[0..ul];
+            d.calFor(st.sampled).recordWithMargin(used, used_m, keep);
             d.stats.rounds += 1;
             if (st.first == null) d.stats.add(st.q1, used.len, keep, if (used.len > 0) keep > 1 else null);
         }
         var ms = d.costs.windowMs(@intCast(rows)) + (if (st.drafted) d.costs.draft else 0.0);
         if (st.ms) |m| ms = m;
-        st.rounds.push(.{ .tokens = got, .ms = ms });
+        st.rounds.push(.{ .tokens = got, .ms = d.overhead(ms) });
         st.used_len = 0;
         st.drafted = false;
         st.ms = null;
@@ -442,7 +471,7 @@ pub const Depth = struct {
         st.first = null;
         if (st.rows != 1 or st.keep != 1) return;
         const kept = token == f.token;
-        d.calFor(st.sampled).record(&.{f.p}, if (kept) 2 else 1);
+        d.calFor(st.sampled).recordWithMargin(&.{f.p}, &.{f.m}, if (kept) 2 else 1);
         d.stats.zero += 1;
         d.stats.add(st.q1, 0, 1, kept);
     }
@@ -522,4 +551,24 @@ test "sampled_cal isolates T=0 and T>0 calibration while preserving single-bucke
     defer single.deinit();
     try std.testing.expect(single.sampled_cal == null);
     try std.testing.expectEqual(single.calForConst(false), single.calForConst(true));
+}
+
+test "a fixed round overhead in the rate verifies deeper, as Bert's E/(table ms + overhead) does" {
+    const gpa = std.testing.allocator;
+    var verify: [16]f64 = undefined;
+    for (&verify, 0..) |*v, r| v.* = 21.4 + 4.6 * @as(f64, @floatFromInt(r));
+    const c: Costs = .{ .verify = &verify, .draft = 3.52, .slot = 0.65 };
+    const conf = [_]f64{ 0.65, 0.65, 0.65, 0.65, 0.65 };
+    var off = try Depth.init(gpa, c, 5, .{});
+    defer off.deinit();
+    var on = try Depth.init(gpa, c, 5, .{ .overhead_ms = 8.0 });
+    defer on.deinit();
+    // the third draft's 0.27 survival misses the modelled rate's bar and clears the overhead's lower one
+    try std.testing.expectEqual(@as(usize, 2), try off.choose(0, &conf, 5, false, null));
+    try std.testing.expectEqual(@as(usize, 3), try on.choose(0, &conf, 5, false, null));
+    try off.record(0, 3, 3, null);
+    try on.record(0, 4, 3, null);
+    try std.testing.expectEqual(3.0 / (verify[2] + 3.52), try off.rate(0));
+    try std.testing.expectEqual(3.0 / (verify[3] + 3.52 + 8.0), try on.rate(0));
+    try std.testing.expectEqual(off.roundMs(6, 1, true) + 8.0, on.roundMs(6, 1, true));
 }

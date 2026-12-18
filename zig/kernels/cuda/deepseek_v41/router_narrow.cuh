@@ -30,7 +30,7 @@ __device__ __forceinline__ void cp_wait_n(int n) {
 template <int RT, int NW>
 __global__ void __launch_bounds__(NW * 32) narrow_kernel(const Args a) {
     constexpr int PD = NW <= 4 && RT <= 4 ? NV : NV / 2;   // gate vectors in flight a lane
-    constexpr int XP = RT <= 4 ? 2 : 0;             // steps of x in flight (0: loaded at use, L1)
+    constexpr int XP = RT <= 8 ? 2 : 0;             // steps of x in flight (0: loaded at use, L1)
     constexpr int TS = (GROUP_INTS * 4 + NW * 512 - 1) / (NW * 512);   // slots the tail needs
     __shared__ __align__(16) uint4 wsh[NW][PD > TS ? PD : TS][32];
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;

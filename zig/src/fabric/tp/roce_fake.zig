@@ -13,7 +13,7 @@ pub const Fake = struct {
     /// The wire's slot (`Hw.wire`), every data write's bound with the send slots.
     pub var slot_bytes: u64 = slot;
     pub var lag: u32 = 1;
-    pub var polls: u64 = 0;
+    pub var polls: std.atomic.Value(u64) = .init(0);
     pub var queue: [2][512]u64 = undefined;
     pub var head: [2]u32 = .{ 0, 0 };
     pub var len: [2]u32 = .{ 0, 0 };
@@ -26,7 +26,7 @@ pub const Fake = struct {
 
     pub fn reset(l: u32) void {
         lag = l;
-        polls = 0;
+        polls.store(0, .release);
         head = .{ 0, 0 };
         len = .{ 0, 0 };
         inflight = 0;
@@ -65,8 +65,8 @@ pub const Fake = struct {
     /// One completion every `lag` polls of a QP's CQ: the HCA finishes writes far slower than they are posted.
     pub fn pollCq(cq: *abi.Cq, _: c_int, wc: [*]abi.Wc) callconv(.c) c_int {
         const q = cq.handle;
-        polls += 1;
-        if (polls % lag != 0 or len[q] == 0) return 0;
+        const n = polls.fetchAdd(1, .acq_rel) + 1;
+        if (n % lag != 0 or len[q] == 0) return 0;
         inflight -= queue[q][head[q]];
         head[q] = (head[q] + 1) % 512;
         len[q] -= 1;

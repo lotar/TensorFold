@@ -271,10 +271,10 @@ __global__ void __launch_bounds__(WK * 32, MINB) seg_linear_kernel(const LinTabl
         for (int i = 0; i < steps; ++i) {
             const int kt = kt0 + i;
             uint32_t a[4];
-            a[0] = __ldg(reinterpret_cast<const uint32_t*>(x0 + kt * 16 + 2 * t));
-            a[1] = __ldg(reinterpret_cast<const uint32_t*>(x1 + kt * 16 + 2 * t));
-            a[2] = __ldg(reinterpret_cast<const uint32_t*>(x0 + kt * 16 + 2 * t + 8));
-            a[3] = __ldg(reinterpret_cast<const uint32_t*>(x1 + kt * 16 + 2 * t + 8));
+            a[0] = *reinterpret_cast<const uint32_t*>(x0 + kt * 16 + 2 * t);
+            a[1] = *reinterpret_cast<const uint32_t*>(x1 + kt * 16 + 2 * t);
+            a[2] = *reinterpret_cast<const uint32_t*>(x0 + kt * 16 + 2 * t + 8);
+            a[3] = *reinterpret_cast<const uint32_t*>(x1 + kt * 16 + 2 * t + 8);
             if constexpr (PF) {
                 if (i + 1 < steps) load_step<K2>(tile + (size_t)(i + 1) * s.stride_k, lane, nxt);
             }

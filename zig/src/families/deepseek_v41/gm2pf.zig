@@ -68,6 +68,8 @@ pub const Routed = struct {
     limit: f64,
     /// gate/up and down widths present (Widths.gm; bit k2): split's launches; `one` checks them when known
     widths: ?[2]u32,
+    /// 0077: certified uniform routed-only gate/up K2 (0 if mixed or unverified)
+    fixed_gu_k2: u32 = 0,
 };
 
 /// The calls of x3gm._run_v2's block for `m` (not off).
@@ -88,8 +90,8 @@ pub fn emit(e: *E, m: Mode, r: Routed) !void {
         if (gu2On(e, r)) {
             // TF_DSV41_GM_GU2: 128-member passes over their own plan (same stable expert order as down's plan)
             const h = try planOf(e, r, "h", 0, 0, false, @divFloor(r.P, bm2) + r.Et + 1, bm2);
-            try gateupCfg(e, r, tab, k2g, h, 0, cfg_gu2);
-        } else try gateup(e, r, tab, k2g, p, 0);
+            try gateupCfg(e, r, tab, k2g, h, 0, cfg_gu2, 0);
+        } else try gateupCfg(e, r, tab, k2g, p, 0, cfg_gu, r.fixed_gu_k2);
         return down(e, r, tab[2], k2d, p, 0);
     }
     const w = r.widths orelse return error.NoWidth;
@@ -123,10 +125,27 @@ fn ticketAt(e: *E, r: Routed, i: i64) !Arg {
 
 /// x3gm.cpp gateup2 (inputs, tables, plan, ticket, scales, xd, K, N, shx, cfg, use_ticket, limit, tables)
 fn gateup(e: *E, r: Routed, tab: [3]Arg, k2g: Arg, p: [5]Arg, j: i64) !void {
-    return gateupCfg(e, r, tab, k2g, p, j, cfg_gu);
+    return gateupCfg(e, r, tab, k2g, p, j, cfg_gu, 0);
 }
 
-fn gateupCfg(e: *E, r: Routed, tab: [3]Arg, k2g: Arg, p: [5]Arg, j: i64, cfg: i64) !void {
+fn gateupCfg(e: *E, r: Routed, tab: [3]Arg, k2g: Arg, p: [5]Arg, j: i64, cfg: i64, fixed_k2: u32) !void {
+    if (cfg == cfg_gu and (fixed_k2 == 5 or fixed_k2 == 6)) {
+        try e.ext("tf_dsv41_x3gm_v1.gateup2", &.{
+            r.xg,                                                        r.xu,
+            tab[0],                                                      tab[1],
+            k2g,                                                         p[0],
+            p[1],                                                        p[2],
+            p[3],                                                        p[4],
+            try ticketAt(e, r, j),                                       try e.weight("{s}.w1.svh", .{r.pre}, .f16, &.{ r.Et, r.I }),
+            try e.weight("{s}.w3.svh", .{r.pre}, .f16, &.{ r.Et, r.I }), try e.weight("{s}.w2.suh", .{r.pre}, .f16, &.{ r.Et, r.I }),
+            r.xd,                                                        .{ .i = r.D },
+            .{ .i = r.I },                                               .{ .b = false },
+            .{ .i = cfg },                                               .{ .b = true },
+            .{ .f = r.limit },                                           .{ .b = true },
+            .{ .i = fixed_k2 },
+        });
+        return;
+    }
     try e.ext("tf_dsv41_x3gm_v1.gateup2", &.{
         r.xg,                                                        r.xu,
         tab[0],                                                      tab[1],

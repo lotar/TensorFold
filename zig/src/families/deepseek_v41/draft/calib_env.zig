@@ -210,7 +210,7 @@ pub fn store(gpa: Allocator, io: std.Io, dir: []const u8, want: Shape, c: Costs,
 /// TF_DSV41_DRAFT_PLAIN_STREAMS' largest value: the most slots a server runs (TF_DSV41_SLOTS).
 pub const max_plain_streams = 16;
 
-/// The depth's knobs (TF_DSV41_DEPTH, _DRAFT_DEPTH, _DRAFT_SKIP, _DEPTH_JOINT, _DEPTH_FAIR, _DEPTH_HOST_MS, rows cap).
+/// The depth's knobs (TF_DSV41_DEPTH, _DRAFT_DEPTH, _DRAFT_SKIP, _DEPTH_JOINT/_FAIR/_HOST_MS/_OVERHEAD_MS, rows cap).
 pub fn depthSettings(get: *const fn ([*:0]const u8) ?[]const u8) !depth.Settings {
     var s: depth.Settings = .{};
     s.code_accept = try @import("sys").environment.value(bool, "TF_DSV41_CODE_ACCEPT", get("TF_DSV41_CODE_ACCEPT"), s.code_accept);
@@ -224,6 +224,7 @@ pub fn depthSettings(get: *const fn ([*:0]const u8) ?[]const u8) !depth.Settings
     s.joint = try @import("sys").environment.value(u2, "TF_DSV41_DEPTH_JOINT", get("TF_DSV41_DEPTH_JOINT"), s.joint);
     s.fair = try @import("sys").environment.value(f64, "TF_DSV41_DEPTH_FAIR", get("TF_DSV41_DEPTH_FAIR"), joint.fair);
     s.host_ms = try @import("sys").environment.value(f64, "TF_DSV41_DEPTH_HOST_MS", get("TF_DSV41_DEPTH_HOST_MS"), joint.host_ms);
+    s.overhead_ms = try @import("sys").environment.value(f64, "TF_DSV41_DEPTH_OVERHEAD_MS", get("TF_DSV41_DEPTH_OVERHEAD_MS"), 0.0);
     if (try @import("sys").environment.value(?u64, "TF_DSV41_GRAPH_ROWS_MAX", get("TF_DSV41_GRAPH_ROWS_MAX"), null)) |v|
         s.max_rows = @max(1, @min(v, costs_mod.max_rows));
     s.plain_streams = try @import("sys").environment.value(usize, "TF_DSV41_DRAFT_PLAIN_STREAMS", get("TF_DSV41_DRAFT_PLAIN_STREAMS"), s.plain_streams);

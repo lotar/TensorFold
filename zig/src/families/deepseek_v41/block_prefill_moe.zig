@@ -62,17 +62,22 @@ pub fn moeRows(s: *Seg, L: u32, n: i64, x: Arg, comptime bias: []const u8, part:
     const wts = try e.buf("L.wts", .{}, .f32, &.{ n, slots });
     // the router a launch a CHUNK of rows; calls of <= 16 rows the narrow kernel (TF_DSV41_RG_NARROW 2)
     const logits = try e.buf("L.logits", .{}, .f32, &.{ n, Et });
+    const use_nb = e.o.non_bos_guard and @import("block.zig").nonBosMask(L).len > 0;
+    const bos_split = use_nb and comptime std.mem.eql(u8, bias, "bias");
+    const keep_bos0 = bos_split and e.start == 0;
     var c0: i64 = 0;
-    while (c0 < n) : (c0 += router_chunk) {
-        const m = @min(router_chunk, n - c0);
-        const whole = m == n;
+    while (c0 < n) {
+        const is_bos_row = keep_bos0 and c0 == 0;
+        const m: i64 = if (is_bos_row) 1 else @min(router_chunk, n - c0);
+        const whole = c0 == 0 and m == n;
         const tile: i64 = for ([_]i64{ 1, 2, 4, 8, 16 }) |t| {
             if (t >= @min(m, 16)) break t;
         } else 16;
-        const cfg: [2]i64 = if (n <= 16) .{ 2, 0 } else if (m > 16) .{ 8, 2 } else .{ 8, 1 };
+        const cfg: [2]i64 = if (m <= 16 and (n <= 16 or is_bos_row)) .{ 2, 0 } else if (m > 16) .{ 8, 2 } else .{ 8, 1 };
+        const b_w = if (use_nb and !is_bos_row) try e.weight("L{d}.moe." ++ bias ++ "_nb", .{L}, .f32, &.{Et}) else try e.weight("L{d}.moe." ++ bias, .{L}, .f32, &.{Et});
         try e.ext("tf_dsv41_router_gemv_v2.route", &.{
             if (whole) x else try rowsOf(e, x, .bf16, c0, m, D),        try e.weight("L{d}.moe.gate", .{L}, .bf16, &.{ Et, D }),
-            try e.weight("L{d}.moe." ++ bias, .{L}, .f32, &.{Et}),      if (whole) pick else try rowsOf(e, pick, .i32, c0, m, slots),
+            b_w,                                                        if (whole) pick else try rowsOf(e, pick, .i32, c0, m, slots),
             if (whole) wts else try rowsOf(e, wts, .f32, c0, m, slots), if (whole) logits else try rowsOf(e, logits, .f32, c0, m, Et),
             try e.buf("s.router.cnt", .{}, .i32, &.{128}),              .{ .i = topk },
             .{ .i = slots },                                            .{ .f = E.dec(e.cfg.routed_scale) },
@@ -90,6 +95,7 @@ pub fn moeRows(s: *Seg, L: u32, n: i64, x: Arg, comptime bias: []const u8, part:
             more[last.args.len] = .{ .arg = .{ .list = &.{} } };
             last.args = more;
         } else if (e.o.r1_sig) try e.appendLast(&.{.{ .list = &.{} }});
+        c0 += m;
     }
     // the kit's fp16 weights, the shared slot masked, the routed slots' contiguous copies
     const rs: i64 = if (n == 1) slots else topk;
@@ -100,25 +106,34 @@ pub fn moeRows(s: *Seg, L: u32, n: i64, x: Arg, comptime bias: []const u8, part:
     const widths = e.w.gm.get(L);
     const rows: i64 = e.o.expert_rows;
     const zb = rows * (topk + 1) * @max(4 * 2 * I, D); // the scratch z's floats (block_moe)
-    // Whole segments past two ranks let the buffer plan charge the actual expert views.
-    const whole_block = e.o.pf4k or e.o.world > 2;
+    // Whole segments past two ranks (or right-sized decode expert_rows) let the buffer plan charge the actual expert views.
+    const whole_block = e.o.pf4k or e.o.world > 2 or e.o.expert_rows < 1024;
     if (!whole_block and (P * D > zb or P * I > rows * (topk + 1) * D)) return error.Unsupported;
     const pre = try e.fmt("L{d}.moe", .{L});
     const xg = try e.view(.{ .buf = "s.ex.z" }, .f16, &.{ P, D }, &.{ D, 1 }, 0);
     const xu = try e.view(.{ .buf = "s.ex.z" }, .f16, &.{ P, D }, &.{ D, 1 }, P * D * 2);
     const xd = try e.view(.{ .buf = "s.ex.xg" }, .f16, &.{ P, I }, &.{ I, 1 }, 0);
     const y = try e.view(.{ .buf = "s.ex.z" }, .f32, &.{ P, D }, &.{ D, 1 }, 0);
-    try e.ext("tf_dsv41_x3gm_v1.rot", &.{
-        x,           .{ .i = D }, pk,          try e.weight("{s}.w1.suh", .{pre}, .f16, &.{ Et, D }), try e.weight("{s}.w3.suh", .{pre}, .f16, &.{ Et, D }),
-        xg,          xu,          .{ .i = D }, .{ .i = topk },                                        .{ .i = P },
-        .{ .i = 2 },
-    });
+    const fixed_gu_k2: u32 = if (e.o.gm_v2 == .one and !e.o.gm_gu2) (e.w.gm_gu_uniform.get(L) orelse 0) else 0;
+    if (fixed_gu_k2 == 5 or fixed_gu_k2 == 6) {
+        try e.ext("tf_dsv41_x3gm_v1.rot", &.{
+            x,           .{ .i = D }, pk,          try e.weight("{s}.w1.suh", .{pre}, .f16, &.{ Et, D }), try e.weight("{s}.w3.suh", .{pre}, .f16, &.{ Et, D }),
+            xg,          xu,          .{ .i = D }, .{ .i = topk },                                        .{ .i = P },
+            .{ .i = 2 }, .{ .i = fixed_gu_k2 },
+        });
+    } else {
+        try e.ext("tf_dsv41_x3gm_v1.rot", &.{
+            x,           .{ .i = D }, pk,          try e.weight("{s}.w1.suh", .{pre}, .f16, &.{ Et, D }), try e.weight("{s}.w3.suh", .{pre}, .f16, &.{ Et, D }),
+            xg,          xu,          .{ .i = D }, .{ .i = topk },                                        .{ .i = P },
+            .{ .i = 2 },
+        });
+    }
     const ticket = try e.buf("L.gm.ticket", .{}, .i32, &.{2 * gm_widths});
     try e.glue(if (again) "gm_ticket_again" else "gm_ticket", &.{ticket});
     const tmax = @divFloor(P, gm_bm) + Et + 1;
     const lim: f64 = E.dec(e.cfg.swiglu_limit);
     // TF_DSV41_GM_V2 (gm2pf.zig): x3gm._run_v2's gm2_kernel launches in place of the loop below
-    if (e.o.gm_v2 != .off) try gm2pf.emit(e, e.o.gm_v2, .{ .L = L, .pre = pre, .P = P, .Et = Et, .D = D, .I = I, .pk = pk, .xg = xg, .xu = xu, .xd = xd, .y = y, .ticket = ticket, .limit = lim, .widths = widths }) else for (0..2) |down| {
+    if (e.o.gm_v2 != .off) try gm2pf.emit(e, e.o.gm_v2, .{ .L = L, .pre = pre, .P = P, .Et = Et, .D = D, .I = I, .pk = pk, .xg = xg, .xu = xu, .xd = xd, .y = y, .ticket = ticket, .limit = lim, .widths = widths, .fixed_gu_k2 = e.w.gm_gu_uniform.get(L) orelse 0 }) else for (0..2) |down| {
         const wd = (widths orelse return error.NoWidth)[down];
         var j: i64 = 0;
         for (0..32) |kk| {
@@ -245,7 +260,8 @@ pub fn engram(s: *Seg, L: u32) !void {
     const kv = try e.buf("L.engram.kv", .{}, .bf16, &.{ n, N });
     const rws = try e.buf("L.engram.rows", .{}, .bf16, &.{ n, K });
     try e.glue("engram_rows", &.{ rws, .{ .i = L } });
-    try s.proj(try e.fmt("L{d}.engram.wkv", .{L}), .strips, rws, K, N, kv);
+    const ew = try e.fmt("L{d}.engram.wkv", .{L});
+    try s.proj(ew, if (e.o.r1 and E.dense3Eligible(K, N, try e.w.k2(ew))) .lanes else .strips, rws, K, N, kv);
     const qk = try e.weight("L{d}.engram.qk", .{L}, .f32, &.{ e.cfg.hc_mult, D });
     // image positions (TF_DSV41_IMAGES=native): the gate times vision.window's keep (0 there)
     const keep: ?Arg = if (e.o.image_keep) try e.buf("w.engram.keep", .{}, .f32, &.{n}) else null;

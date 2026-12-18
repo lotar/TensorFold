@@ -66,6 +66,10 @@ pub fn afterPick(ctx: *anyopaque, pick: fwd.Forward.PickDevice) anyerror!void {
 /// After a sampled call's device choice (every rank): a sampled armed slot gets its rows; the round may start.
 pub fn afterSample(ctx: *anyopaque, row0: u32, n: u32, chosen: u64) anyerror!void {
     const x: *SlotPass = @ptrCast(@alignCast(ctx));
+    if (chosen == 0 or n == 0) {
+        x.armed = @splat(null);
+        return;
+    }
     const b = x.bat orelse return;
     for (&x.armed, 0..) |*am, sl| if (am.*) |*a| if (a.sampled) {
         const pd = b.pend[sl] orelse continue;
@@ -118,8 +122,10 @@ pub fn tryLaunch(x: *SlotPass) !void {
     try cuda.DeviceBuffer.uploadAsync(.{ .d = r.d, .ptr = dev + 8 * scr_segs, .len = 8 * (scr_acc - scr_segs) }, 0, std.mem.sliceAsBytes(h[scr_segs..scr_acc]), r.stream.handle);
     const ops = r.kernels.others(r.stream);
     try ops.dsAcceptRows(dev + 8 * scr_picks, dev + 8 * scr_ids, dev + 8 * scr_segs, k, dev + 8 * scr_acc);
-    try r.d.check(r.d.api.cuMemcpyDtoHAsync_v2(x.hscr.?.bytes.ptr + 8 * scr_acc, dev + 8 * scr_acc, 8 * 3 * k, r.stream.handle), "cuMemcpyDtoHAsync");
-    try x.staged.?.record(r.stream);
+    if (x.f.comm.rank() == 0 or x.f.link == null) {
+        try r.d.check(r.d.api.cuMemcpyDtoHAsync_v2(x.hscr.?.bytes.ptr + 8 * scr_acc, dev + 8 * scr_acc, 8 * 3 * k, r.stream.handle), "cuMemcpyDtoHAsync");
+        try x.staged.?.record(r.stream);
+    }
     // each slot's whole window into its rings: overlapped from the taps mark when recorded, else here in the stream
     if (x.side != null and b.marked) {
         try x.ingestRound(slots[0..k], true);
@@ -219,7 +225,7 @@ pub fn takeDevice(x: *SlotPass, asks: []const iface.Ask) !bool {
     x.begun_dev = true;
     x.dstats.device_starts += 1;
     // the chain after the round's passes (enqueued at the pick), the round's event re-recorded after it
-    if (try x.launchChain(asks)) try x.dev.?.mark();
+    if (try x.launchChain(asks) or x.dev.?.active == .graphs) try x.dev.?.mark();
     return true;
 }
 
@@ -276,14 +282,20 @@ pub fn devLaunchRound(x: *SlotPass, asks: []const iface.Ask) !void {
 
 /// TF_DSV41_DRAFT_CHAIN: the round's chain on the device after its passes, slot order; false: host chain later.
 pub fn launchChain(x: *SlotPass, asks: []const iface.Ask) !bool {
-    const ch = (x.dev orelse return false).chain orelse return false;
+    const d = x.dev orelse return false;
+    const ch = d.chain orelse return false;
     var an: [16]u32 = undefined;
     var ps: [16]dspark.Params = undefined;
     for (x.order[0..asks.len], 0..) |i, j| {
         an[j] = asks[i].anchor;
         ps[j] = asks[i].params;
     }
-    return ch.launch(x.f.runner, x.f.cfg, x.f.widths, x.f.opts, an[0..asks.len], ps[0..asks.len]);
+    const launched = try ch.launch(x.f.runner, x.f.cfg, x.f.widths, x.f.opts, d.gathered.ptr, d.world, d.k, x.group, an[0..asks.len], ps[0..asks.len]);
+    // On-demand diagnostic DtoH download ONLY during the first 8 chain-check rounds (outside pass graphs!).
+    if (d.active == .graphs and (!launched or ch.stats.rounds <= dsd.Chain.check_rounds)) {
+        try d.downloadHost(asks.len * x.f.cfg.dspark_block);
+    }
+    return launched;
 }
 
 /// The round's results: the event waited for, each group's candidates unpacked, each slot's chain.
@@ -312,6 +324,8 @@ pub fn devFinishRound(x: *SlotPass, asks: []const iface.Ask, out: []iface.Propos
     defer scratch.deinit();
     const tc = ph.start(x.f.phases, .@"draft.chain");
     defer tc.stop();
+    try x.one.ensureHostMarkov();
+    defer x.one.releaseHostMarkov();
     // rows of the round are in sorted-slot order: the j-th sorted ask's rows at j x n
     for (x.order[0..b.n], 0..) |i, j| {
         const a = asks[i];
@@ -319,6 +333,7 @@ pub fn devFinishRound(x: *SlotPass, asks: []const iface.Ask, out: []iface.Propos
         const cd = x.cand[j * n * c ..][0 .. n * c];
         const cv = x.cval[j * n * c ..][0 .. n * c];
         try dspark.chain(scratch.allocator(), x.one.markov, cd, cv, c, a.anchor, a.params, if (x.one.conf != null) x.hid[j * n * D ..][0 .. n * D] else null, o.drafts, o.conf);
+        if (o.margin) |mg| @memset(mg, -1.0);
         if (o.cand) |t| {
             if (t.len != cd.len) return error.CandidateWidth;
             @memcpy(t, cd);
@@ -343,30 +358,55 @@ pub fn chainResults(x: *SlotPass, ch: *dsd.Chain, asks: []const iface.Ask, out: 
     // the first rounds: the host's chain over the same candidates too (a near tie may differ by fp32 order)
     const checking = ch.stats.rounds <= dsd.Chain.check_rounds;
     const D: usize = x.f.cfg.hidden;
+    if (trees and !checking and x.dev.?.active == .graphs) {
+        try x.dev.?.downloadHost(b.n * n);
+        try x.dev.?.mark();
+        try x.dev.?.wait();
+    }
     if (trees or checking) for (b.groups[0..b.ng]) |g| {
         const at = g[0] * n;
         try x.dev.?.unpack((g[1] - g[0]) * n, at, x.f.cfg.vocab, x.cand[at * c ..], x.cval[at * c ..], if (checking and x.one.conf != null) x.hid[at * D ..] else null);
     };
     if (checking) {
+        try x.one.ensureHostMarkov();
         var scratch = std.heap.ArenaAllocator.init(x.gpa);
         defer scratch.deinit();
         var drafts: [64]u32 = undefined;
         var conf: [64]f32 = undefined;
         for (x.order[0..b.n], 0..) |i, j| {
             const a = asks[i];
-            try dspark.chain(scratch.allocator(), x.one.markov, x.cand[j * n * c ..][0 .. n * c], x.cval[j * n * c ..][0 .. n * c], c, a.anchor, a.params, if (x.one.conf != null) x.hid[j * n * D ..][0 .. n * D] else null, drafts[0..n], conf[0..n]);
+            var cp = a.params;
+            if (ch.has_emc and cp.sampled and cp.top_k == 0 and cp.min_p <= 0.0) {
+                cp.seed ^= @import("dsv41_kernels").sampling.Functions.emc_draft_salt;
+            }
+            try dspark.chain(scratch.allocator(), x.one.markov, x.cand[j * n * c ..][0 .. n * c], x.cval[j * n * c ..][0 .. n * c], c, a.anchor, cp, if (x.one.conf != null) x.hid[j * n * D ..][0 .. n * D] else null, drafts[0..n], conf[0..n]);
             for (drafts[0..n], res.draft[j * n ..][0..n]) |h, d| {
                 ch.checked += 1;
                 if (h != @as(u32, @intCast(d))) ch.differ += 1;
             }
         }
-        if (ch.stats.rounds == dsd.Chain.check_rounds) ch.verdict();
+        if (ch.stats.rounds == dsd.Chain.check_rounds) {
+            ch.verdict();
+            x.one.releaseHostMarkov();
+        }
     }
     for (x.order[0..b.n], 0..) |i, j| {
         const o = out[i];
         if (o.drafts.len != n or o.conf.len != n) return error.CandidateWidth;
         for (o.drafts, res.draft[j * n ..][0..n]) |*t, v| t.* = @intCast(v);
         if (ch.conf) @memcpy(o.conf, res.conf[j * n ..][0..n]) else @memset(o.conf, 0.5);
+        if (o.margin) |mg| {
+            if (ch.has_margin and mg.len == n) @memcpy(mg, res.margin[j * n ..][0..n]) else @memset(mg, -1.0);
+        }
+        if (o.emc) |em| {
+            if (ch.emcResults()) |er| {
+                if (em.len >= n) {
+                    const src_bytes = std.mem.sliceAsBytes(er[j * n ..][0..n]);
+                    @memcpy(std.mem.sliceAsBytes(em[0..n]), src_bytes);
+                    if (n < em.len) @memset(em[n..], .{});
+                } else @memset(em, .{});
+            } else @memset(em, .{});
+        }
         if (o.cand) |t| {
             if (t.len != n * c) return error.CandidateWidth;
             @memcpy(t, x.cand[j * n * c ..][0 .. n * c]);
@@ -384,6 +424,11 @@ pub fn devGroup(x: *SlotPass, ms: []const rows.Member, at: usize) !void {
     const d = x.dev.?;
     const f = x.f;
     const n: u32 = f.cfg.dspark_block;
+    if (f.paged_rope != null) {
+        var rgs: [16]@import("paged_rope.zig").Range = undefined;
+        for (ms, rgs[0..ms.len]) |m, *rg| rg.* = .{ .lo = m.start, .hi = m.start + n };
+        try f.ensureRopeRanges(rgs[0..ms.len]);
+    }
     const lay = emit.Layout.of(@intCast(ms.len), n, f.cfg.window);
     const sv = try d.statics(at / @as(usize, n), @intCast(lay.len64), @intCast(lay.len32));
     rows.stage(lay, n, f.cfg.window, @intCast(emit.ringRows(f.cfg)), x.one.shape.noise, ms, sv[0], sv[1]);
@@ -453,6 +498,10 @@ pub fn glueFn(ctx: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!vo
         const recv = try r.tensorAddr(c.args[1].arg.t);
         try comm.allGather(rws, recv, n * D, .bf16, s);
         return k.embedSum(recv, Wd, n, D, try r.tensorAddr(c.args[0].arg.t));
+    }
+    if (std.mem.eql(u8, step, "exchange")) {
+        const part = c.args[0].arg.t;
+        return comm.allGather(try r.tensorAddr(part), try r.tensorAddr(c.args[1].arg.t), numel(part), .bf16, s);
     }
     if (std.mem.eql(u8, step, "exchange_f32")) {
         const part = c.args[0].arg.t;

@@ -13,6 +13,7 @@ struct WcArgs {
     int* counters;
     int y_dtype;
     int n, sk, m, k;
+    int o_stride;
     int wk;
 };
 
@@ -51,6 +52,7 @@ __device__ __forceinline__ void linear_wc_body(const WcArgs& a) {
     extern __shared__ __align__(128) unsigned char smb[];
     __shared__ int last;
     const int M = a.m, K = a.k, N = a.n, SK = a.sk, WK = a.wk;
+    const size_t y_stride = a.o_stride > 0 ? (size_t)a.o_stride : (size_t)N;
     const int G = (M + RG - 1) / RG, grp = blockIdx.x % G, nb = blockIdx.x / G, split = blockIdx.y;
     const int NB = N >> 7;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
@@ -59,6 +61,10 @@ __device__ __forceinline__ void linear_wc_body(const WcArgs& a) {
     const half* xh = static_cast<const half*>(a.xh);
     const int col0 = nb * 128, mg = grp * RG, rows = imin(RG, M - mg);
     const int S = nks / KS;
+    int lword, loff;
+    lane_start<K2>(lane, lword, loff);
+    const int w1_idx = (lword + 1 >= TW) ? (lword + 1 - TW) : (lword + 1);
+    const int w2_idx = (LW > 2) ? ((lword + 2 >= TW) ? (lword + 2 - TW) : (lword + 2)) : 0;
 
     // stage s: k steps s KS .. s KS + KS - 1 of the split into ring slot s % NS; always one commit group
     auto issue = [&](int s) {
@@ -103,9 +109,15 @@ __device__ __forceinline__ void linear_wc_body(const WcArgs& a) {
         uint32_t b[KS][2][2];
 #pragma unroll
         for (int ks = 0; ks < KS; ++ks) {
-            uint32_t w[LW];
-            sh_lane_words<K2>(raw + ks * Lay::RAW + warp * TW, lane, w);
-            decode_lane<K2, CB>(w, lane, b[ks][0], b[ks][1]);
+            const uint32_t* tj = raw + ks * Lay::RAW + warp * TW;
+            if constexpr (K2 == 10 || K2 == 12) {
+                const uint32_t w[3] = {tj[lword], tj[w1_idx], tj[w2_idx]};
+                decode_lane_mul1_hoisted<K2>(w, loff, b[ks][0], b[ks][1]);
+            } else {
+                uint32_t w[LW];
+                sh_lane_words<K2>(tj, lane, w);
+                decode_lane<K2, CB>(w, lane, b[ks][0], b[ks][1]);
+            }
         }
 #pragma unroll
         for (int ks = 0; ks < KS; ++ks)
@@ -172,7 +184,7 @@ __device__ __forceinline__ void linear_wc_body(const WcArgs& a) {
             const float4 u = *reinterpret_cast<const float4*>(red + rr * 128 + 4 * lane);
             float v[4] = {u.x, u.y, u.z, u.w};
             finish(v, lane, a.svh, a.bias, col0 + 4 * lane);
-            store4(a.y, a.y_dtype, (size_t)(mg + rr) * N + col0 + 4 * lane, v);
+            store4(a.y, a.y_dtype, (size_t)(mg + rr) * y_stride + col0 + 4 * lane, v);
         }
         return;
     }
@@ -196,7 +208,7 @@ __device__ __forceinline__ void linear_wc_body(const WcArgs& a) {
             }
             float v[4] = {sum.x, sum.y, sum.z, sum.w};
             finish(v, lane, a.svh, a.bias, col0 + 4 * lane);
-            store4(a.y, a.y_dtype, (size_t)(mg + rr) * N + col0 + 4 * lane, v);
+            store4(a.y, a.y_dtype, (size_t)(mg + rr) * y_stride + col0 + 4 * lane, v);
         }
         if (threadIdx.x == 0) a.counters[grp * NB + nb] = 0;
     }
@@ -212,6 +224,6 @@ __device__ __forceinline__ void linear_wc_body(const WcArgs& a) {
     TF_EXL3_WC(K2, 2, 2, false, 0) TF_EXL3_WC(K2, 2, 4, false, 0) TF_EXL3_WC(K2, 4, 2, false, 0)            \
     TF_EXL3_WC(K2, 4, 4, false, 0) TF_EXL3_WC(K2, 2, 2, true, 1) TF_EXL3_WC(K2, 2, 4, true, 1)              \
     TF_EXL3_WC(K2, 4, 2, true, 1) TF_EXL3_WC(K2, 4, 4, true, 1)
-TF_EXL3_WC_K2(8) TF_EXL3_WC_K2(12)
+TF_EXL3_WC_K2(8) TF_EXL3_WC_K2(10) TF_EXL3_WC_K2(12)
 #undef TF_EXL3_WC_K2
 #undef TF_EXL3_WC

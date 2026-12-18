@@ -193,16 +193,22 @@ pub fn attention(e: *Emitter, L: u32) !void {
     const x = try e.buf("w.out", .{}, .bf16, &.{ n, D });
     const indexer = md == .full or md == .reindex;
     const own_kv = md == .full;
+    const idx_ratio: i64 = if (md == .reindex) e.cfg.compressRatio(kv_src.?) else ratio;
+    const skip_index = indexer and e.o.short_idx_skip and !e.o.front_stage and
+        idx_ratio > 0 and e.end() <= idx_ratio * @as(i64, e.cfg.index_topk);
     // the indexer's head weights (a bf16 GEMV over the normed input)
     const iw = try e.buf("L.ix_w", .{}, .bf16, &.{ n, IH });
     // index layer: fork, side indexer chain, main q group, join, attn; other layers: side SWA store, main q group
-    if (indexer) e.fork();
-    if (indexer) try e.triton("_plain", .{ n, IH, 1 }, &.{
-        .{ .name = "X", .arg = x },                                                        .{ .name = "x_rs", .arg = .{ .i = D } },
-        .{ .name = "W", .arg = try e.weight("L{d}.attn.ix_wp", .{L}, .f32, &.{ IH, D }) }, .{ .name = "w_rs", .arg = .{ .i = D } },
-        .{ .name = "OUT", .arg = iw },                                                     .{ .name = "K", .arg = .{ .i = D } },
-        .{ .name = "N", .arg = .{ .i = IH } },                                             .{ .name = "BK", .arg = .{ .i = 256 } },
-        .{ .name = "PDL", .arg = .{ .b = false } },                                        .{ .name = "BF16", .arg = .{ .b = true } },
+    if (indexer and !skip_index) e.fork();
+    if (indexer and !skip_index) try e.ext("tf_dsv41_plain_bf16.gemm", &.{
+        x,
+        try e.weight("L{d}.attn.ix_wp", .{L}, .bf16, &.{ IH, D }),
+        iw,
+        .{ .i = n },
+        .{ .i = IH },
+        .{ .i = D },
+        .{ .i = D },
+        .{ .i = IH },
     });
     e.onMain();
     // x group: wq_a, wkv (+ the compressor's on a KV source)
@@ -282,7 +288,14 @@ pub fn attention(e: *Emitter, L: u32) !void {
             .{ .name = "ROWS", .arg = .{ .b = false } },                                     .{ .name = "PDL", .arg = .{ .b = false } },
         });
     }
-    if (indexer) try e.index(L, if (e.o.r1) qa else qn, iw, qnorm);
+    if (indexer) {
+        if (skip_index) {
+            const sel = try e.selection(L);
+            try e.glue("iota_vis", &.{ sel[0], sel[1], try e.buf("w.pos64", .{}, .i64, &.{n}), .{ .i = idx_ratio } });
+        } else {
+            try e.index(L, if (e.o.r1) qa else qn, iw, qnorm);
+        }
+    }
     const early: ?Received = if (indexer and e.o.pool != null and e.o.pool.?.split and e.o.pool.?.early and (n <= 16 or e.o.rows))
         try e.exchange(kv_src.?, e.cfg.compressRatio(kv_src.?), (try e.selection(L))[0])
     else
@@ -338,13 +351,19 @@ pub fn attention(e: *Emitter, L: u32) !void {
         const last = &e.out.items[e.out.items.len - 1];
         const more = try e.a.alloc(calls.Named, last.args.len + 2);
         @memcpy(more[0..last.args.len], last.args);
-        more[last.args.len] = .{ .arg = .{ .i = if (e.o.batch_invariant) @import("batch_invariance.zig").attnSplit(n, true) else attnSplit(n) } };
+        more[last.args.len] = .{ .arg = .{ .i = if (e.o.batch_invariant) @import("batch_invariance.zig").attnSplit(n, true) else if (attnFold(e, try e.rankGroups(), @divExact(H * hd, @as(i64, @intCast(try e.rankGroups()))))) attnSplit(n) else @import("block_index.zig").attnSplitFor(n, ratio == 0) } };
         more[last.args.len + 1] = .{ .arg = .{ .i = 1 } };
         last.args = more;
     } else if (e.o.r1_sig) try e.appendLast(&.{ .{ .i = 0 }, .{ .i = 0 } });
     // o: wo_a's groups over the heads' columns, then wo_b (this rank's partial)
     const g: usize = try e.rankGroups();
     const gk: i64 = @divExact(H * hd, @as(i64, @intCast(g)));
+    // TF_DSV41_ROT_FOLD bit 1: the merge also writes wo_a's rot_in rows (L.o.xh), so wo_a has no rot_in launch
+    const merged = attnFold(e, g, gk);
+    if (merged) {
+        const rows = try woaRows(e, L, g, gk);
+        try e.appendLast(&rows);
+    }
     const oa = try e.buf("L.oa", .{}, .bf16, &.{ n, @as(i64, @intCast(g)) * e.cfg.o_lora });
     var po: [8]Proj = undefined;
     for (po[0..g], 0..) |*p, i| p.* = .{
@@ -355,10 +374,40 @@ pub fn attention(e: *Emitter, L: u32) !void {
         .k = @intCast(gk),
         .n = e.cfg.o_lora,
     };
-    try e.fused("o", po[0..g]);
     const part_out = if (e.o.world == 1 and e.o.format == .release_fp8) blk_p: {
         _ = try e.buf("w.recv.attn", .{}, .bf16, &.{ 1, n, D });
         break :blk_p try e.view(.{ .buf = "w.recv.attn" }, .bf16, &.{ n, D }, &.{ D, 1 }, 0);
     } else try e.buf("L.part", .{}, .bf16, &.{ n, D });
-    try e.fused("wo_b", &.{.{ .w = try e.fmt("L{d}.attn.wo_b", .{L}), .x = oa, .y = part_out, .k = g * e.cfg.o_lora, .n = @intCast(D) }});
+    // TF_DSV41_ROT_FOLD bit 0: wo_a's epilogue writes wo_b's rot_in rows (L.wo_b.xh), so wo_b has no rot_in launch
+    const wo_b = try e.fmt("L{d}.attn.wo_b", .{L});
+    const kb: i64 = @intCast(g * e.cfg.o_lora);
+    const fold = woFold(e, po[0..g]);
+    const rot: block.Emitter.Rot = if (fold) .{ .out = .{ .suh = try e.weight("{s}.suh", .{wo_b}, .f16, &.{kb}), .xh = try e.buf("L.wo_b.xh", .{}, .f16, &.{n * kb}), .ld = kb }, .in = merged } else .{ .in = merged };
+    try e.fusedRot("o", po[0..g], null, rot);
+    try e.fusedRot("wo_b", &.{.{ .w = wo_b, .x = oa, .y = part_out, .k = @intCast(kb), .n = @intCast(D) }}, null, .{ .in = fold });
+}
+
+/// TF_DSV41_ROT_FOLD bit 1 (3b): R1's split merge, whose warps each store one head's 128-column block, rotates them
+pub fn attnFold(e: *const Emitter, g: usize, gk: i64) bool {
+    if (e.o.rot_fold & 2 == 0 or !e.o.r1) return false;
+    // whole groups of whole blocks (o's columns are wo_a's k), at most the kernel's 8 groups and its 512-wide heads
+    return e.cfg.head_dim == 512 and g >= 1 and g <= 8 and @mod(gk, 128) == 0;
+}
+
+/// The fold's attention arguments as fusedRot lays out wo_a's rot_in: each group's suh, L.o.xh and group i at i n gk.
+pub fn woaRows(e: *Emitter, L: u32, g: usize, gk: i64) ![3]Arg {
+    const suh = try e.a.alloc(Arg, g);
+    const offs = try e.a.alloc(i64, g);
+    for (suh, offs, 0..) |*s, *off, i| {
+        s.* = try e.weight("L{d}.attn.wo_a.{d}.suh", .{ L, i }, .f16, &.{gk});
+        off.* = @as(i64, @intCast(i)) * e.n * gk;
+    }
+    return .{ .{ .list = suh }, try e.buf("L.o.xh", .{}, .f16, &.{@as(i64, @intCast(g)) * e.n * gk}), try e.ints(offs) };
+}
+
+/// TF_DSV41_ROT_FOLD bit 0 (3a): wo_a's groups on whole 128-column blocks, so the epilogue rotates as rot_in does
+pub fn woFold(e: *const Emitter, po: []const Proj) bool {
+    if (e.o.rot_fold & 1 == 0) return false;
+    for (po) |p| if (p.col % 128 != 0 or p.n % 128 != 0) return false;
+    return true;
 }

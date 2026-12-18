@@ -138,6 +138,7 @@ pub const Roce = struct {
     // host emulation of the kernel's side (tests)
     host_epoch: u32 = 0,
     aborted: std.atomic.Value(bool) = .init(false),
+    idle_skips: std.atomic.Value(u64) = .init(0),
 
     pub fn regionBytes(slot: usize) usize {
         return send_off + 4 * slot;
@@ -350,7 +351,7 @@ pub const Roce = struct {
     }
 
     /// The proxy loop: spin on the doorbell, post each new sequence (at most two pending), reap while idle, then nap.
-    fn proxyLoop(r: *Roce) void {
+    pub fn proxyLoop(r: *Roce) void {
         if (r.cpu) |cpu| pin(cpu);
         var idle: u64 = 0;
         while (r.running.load(.monotonic)) {
@@ -358,7 +359,13 @@ pub const Roce = struct {
             const seq = r.word(w_seq).load(.acquire);
             if (seq == r.last_seq) {
                 idle += 1;
-                if (idle % 64 == 0) r.wire.reap() catch |e| return r.fail("completion: {t}", .{e});
+                if (idle % 64 == 0) {
+                    if (!r.linkIdle()) {
+                        r.wire.reap() catch |e| return r.fail("completion: {t}", .{e});
+                    } else if (@import("builtin").is_test) {
+                        _ = r.idle_skips.fetchAdd(1, .release);
+                    }
+                }
                 if (idle >= idle_spins) sock.sleepNs(20 * std.time.ns_per_us) else std.atomic.spinLoopHint();
                 continue;
             }

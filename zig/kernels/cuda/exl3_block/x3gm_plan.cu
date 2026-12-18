@@ -15,7 +15,9 @@ __global__ void __launch_bounds__(NT) plan_kernel(const int* __restrict__ pick, 
                                                   int* __restrict__ poff, int* __restrict__ pcnt,
                                                   int* __restrict__ npass) {
     __shared__ int cnt[EMAX + 1];        // counts of values 0..E, then (scatter) the moving bases
-    __shared__ int pend[EMAX];           // inclusive scan of passes an expert
+    __shared__ int s_cnt[EMAX];          // saved raw counts of experts 0..E-1
+    __shared__ int s_ord[EMAX];          // expert IDs sorted by descending count (tie-break: ascending ID)
+    __shared__ int pend[EMAX];           // inclusive scan of passes in descending-count rank order
     __shared__ int wc[NW][EMAX + 1];     // a chunk's per-warp counts of each value (scatter)
     __shared__ int scan_tmp[NT];
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, V = E + 1;
@@ -25,7 +27,21 @@ __global__ void __launch_bounds__(NT) plan_kernel(const int* __restrict__ pick, 
     for (int i = tid; i < P; i += NT) atomicAdd(&cnt[pick[i]], 1);    // counts: order-free
     __syncthreads();
 
-    // exclusive scans: bases of values 0..E and pend over the first E; V <= NT * 2, two elements a thread
+    // Save raw expert counts and compute parallel O(E^2) descending-count rank order (heavy experts first)
+    if (tid < E) s_cnt[tid] = cnt[tid];
+    __syncthreads();
+    if (tid < E) {
+        const int c_me = s_cnt[tid];
+        int rk = 0;
+        for (int j = 0; j < E; ++j) {
+            const int cj = s_cnt[j];
+            if (cj > c_me || (cj == c_me && j < tid)) ++rk;
+        }
+        s_ord[rk] = tid;
+    }
+    __syncthreads();
+
+    // exclusive scans: bases of values 0..E and pend over the first E (in rank order); V <= NT * 2, two elements a thread
     auto block_scan = [&](int x) {       // inclusive scan of one value a thread
         scan_tmp[tid] = x;
         __syncthreads();
@@ -41,7 +57,8 @@ __global__ void __launch_bounds__(NT) plan_kernel(const int* __restrict__ pick, 
     };
     int c0 = 2 * tid < V ? cnt[2 * tid] : 0, c1 = 2 * tid + 1 < V ? cnt[2 * tid + 1] : 0;
     const int b_end = block_scan(c0 + c1);                    // inclusive over pairs of values
-    const int n0 = 2 * tid < E ? (c0 + bm - 1) / bm : 0, n1 = 2 * tid + 1 < E ? (c1 + bm - 1) / bm : 0;
+    const int n0 = 2 * tid < E ? (s_cnt[s_ord[2 * tid]] + bm - 1) / bm : 0;
+    const int n1 = 2 * tid + 1 < E ? (s_cnt[s_ord[2 * tid + 1]] + bm - 1) / bm : 0;
     const int p_end = block_scan(n0 + n1);
     __syncthreads();
     if (2 * tid < V) cnt[2 * tid] = b_end - c0 - c1;           // base of value 2 tid
@@ -50,7 +67,7 @@ __global__ void __launch_bounds__(NT) plan_kernel(const int* __restrict__ pick, 
     if (2 * tid + 1 < E) pend[2 * tid + 1] = p_end;
     __syncthreads();
 
-    // pass tables (counts recomputed from the bases: base[v + 1] - base[v], base[E + 1] = P)
+    // pass tables in descending-count rank order (disjoint writes per pass -> bit-identical, eliminates wave-tail stragglers)
     const int tmax = P / bm + E + 1;
     const int npe_last = E > 0 ? pend[E - 1] : 0;
     for (int t = tid; t < tmax; t += NT) {
@@ -59,10 +76,11 @@ __global__ void __launch_bounds__(NT) plan_kernel(const int* __restrict__ pick, 
             const int mid = (lo + hi) >> 1;
             if (pend[mid] <= t) lo = mid + 1; else hi = mid;
         }
-        const int e = lo < E - 1 ? lo : E - 1;
-        const int ce = (e + 1 < V ? cnt[e + 1] : P) - cnt[e];
+        const int rk = lo < E - 1 ? lo : E - 1;
+        const int e = E > 0 ? s_ord[rk] : 0;
+        const int ce = E > 0 ? s_cnt[e] : 0;
         const int npe_e = (ce + bm - 1) / bm;
-        const long long j = (long long)t - (pend[e] - npe_e);
+        const long long j = (long long)t - (pend[rk] - npe_e);
         long long o = (long long)cnt[e] + j * bm;
         const long long cap = P - 1 > 0 ? P - 1 : 0;
         if (o > cap) o = cap;

@@ -346,7 +346,8 @@ pub const Builder = struct {
         const natives = try b.a.alloc(NativePlan, specs.len);
         for (specs.items(), natives) |s, *v| {
             const stem = s.suffix[0 .. s.suffix.len - ".weight".len];
-            const base = (try b.findDspark(stem, &fb)) orelse {
+            const alt: ?[]const u8 = if (std.mem.eql(u8, stem, "markov_head.embed")) "markov_head.markov_w1" else if (std.mem.eql(u8, stem, "markov_head.head")) "markov_head.markov_w2" else null;
+            const base = (try b.findDspark(stem, &fb)) orelse (if (alt) |a| try b.findDspark(a, &fb) else null) orelse {
                 if (!quiet) log.warn("no mtp block holds {s}", .{stem});
                 return error.MissingTensor;
             };

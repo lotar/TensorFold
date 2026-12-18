@@ -233,13 +233,23 @@ pub fn glueOne(ctx: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!v
     }
     if (eql(u8, step, "gm_picks")) {
         const pick = x[0].arg.t;
-        return k.gmPicks(try r.tensorAddr(pick), try r.tensorAddr(x[1].arg.t), dim(pick, 1), dim(x[2].arg.t, 1), dim(pick, 0), try r.tensorAddr(x[2].arg.t), try r.tensorAddr(x[3].arg.t));
+        const pk_addr = try r.tensorAddr(x[2].arg.t);
+        const rows = dim(pick, 0);
+        const topk = dim(x[2].arg.t, 1);
+        st.pf_pick_dev = pk_addr;
+        st.pf_pick_count = rows * topk;
+        st.pf_rows = rows;
+        return k.gmPicks(try r.tensorAddr(pick), try r.tensorAddr(x[1].arg.t), dim(pick, 1), topk, rows, pk_addr, try r.tensorAddr(x[3].arg.t));
     }
     if (eql(u8, step, "gm_ticket")) {
         // a layer's MoE starts here: the layer gm_plan's K2 tables are of
         if (st.moe >= st.layers.len) return error.BadGlue;
         st.layer = st.layers[st.moe];
         st.moe += 1;
+        if (f.expert_slab) |slab| {
+            const next_L: ?u32 = if (st.moe < st.layers.len) st.layers[st.moe] else null;
+            try slab.ensurePrefillLayer(r, st.layer, next_L, st.pf_pick_dev, st.pf_pick_count, st.pf_rows);
+        }
         return zero(r, try r.tensorAddr(x[0].arg.t), bytesOf(x[0].arg.t));
     }
     if (eql(u8, step, "gm_plan")) {
@@ -270,8 +280,13 @@ pub fn glueOne(ctx: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!v
     if (eql(u8, step, "moe_sum")) {
         // bf16(routed + shared): one RNE of the fp32 sum; no shared expert: the routed partial's cast
         const routed = x[0].arg.t;
-        if (x.len == 3) return k.addBf16(try r.tensorAddr(routed), try r.tensorAddr(x[1].arg.t), try r.tensorAddr(x[2].arg.t), numel(routed));
-        return k.castBf16(try r.tensorAddr(routed), try r.tensorAddr(x[1].arg.t), numel(routed));
+        if (x.len == 3) {
+            try k.addBf16(try r.tensorAddr(routed), try r.tensorAddr(x[1].arg.t), try r.tensorAddr(x[2].arg.t), numel(routed));
+        } else {
+            try k.castBf16(try r.tensorAddr(routed), try r.tensorAddr(x[1].arg.t), numel(routed));
+        }
+        if (f.expert_slab) |slab| try slab.markPrefillLayerDone(r, st.layer);
+        return;
     }
     return Forward.glueFn(ctx, r, c);
 }

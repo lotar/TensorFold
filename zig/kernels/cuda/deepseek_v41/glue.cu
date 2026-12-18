@@ -186,6 +186,191 @@ __global__ void __launch_bounds__(DS_NT) ds_cands_kernel(const float* __restrict
     }
 }
 
+// Parallel 2-stage exact DSpark candidates (bit-identical to ds_cands_kernel):
+// Stage 1: grid=(parts, rows, 1), block=256 -> emits k unsorted top keys per partition into part_keys.
+// Stage 2: grid=(rows, 1, 1), block=512 -> bitonic-sorts parts*k keys in SMEM and emits exact top k.
+constexpr int DS_PART_NT = 256;
+constexpr int DS_MERGE_MAX = 1024;
+
+extern "C" __global__ void __launch_bounds__(DS_PART_NT)
+dsv41_ds_cands_part(const float* __restrict__ lg, long long ld, int V, int k, int parts,
+                    unsigned long long* __restrict__ part_keys) {
+    __shared__ int hist[256];
+    __shared__ unsigned long long s_prefix, s_mask;
+    __shared__ int s_need, s_done, s_n;
+    const int tid = threadIdx.x;
+    const int part = blockIdx.x;
+    const int r = blockIdx.y;
+    const float* row = lg + (long long)r * ld;
+    const int chunk = (V + parts - 1) / parts;
+    const int c0 = part * chunk;
+    const int c1 = (c0 + chunk < V) ? (c0 + chunk) : V;
+    const int n_part = c1 > c0 ? (c1 - c0) : 0;
+    const int c = n_part < k ? n_part : k;
+    unsigned long long* o = part_keys + ((long long)r * parts + part) * k;
+    if (c == 0) {
+        for (int i = tid; i < k; i += DS_PART_NT) o[i] = 0ull;
+        return;
+    }
+    if (tid == 0) { s_prefix = 0; s_mask = 0; s_need = c; s_done = 0; }
+    __syncthreads();
+    for (int shift = 56; shift >= 0; shift -= 8) {
+        hist[tid] = 0;
+        __syncthreads();
+        const unsigned long long prefix = s_prefix, mask = s_mask;
+        for (int i = c0 + tid; i < c1; i += DS_PART_NT) {
+            const unsigned long long u = ds_key(row[i], i);
+            if ((u & mask) == prefix) atomicAdd(&hist[(u >> shift) & 255], 1);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int need = s_need, d = 255;
+            for (; d > 0 && hist[d] < need; --d) need -= hist[d];
+            s_need = need;
+            s_prefix = prefix | ((unsigned long long)d << shift);
+            s_mask = mask | (255ull << shift);
+            s_done = hist[d] == need;
+        }
+        __syncthreads();
+        if (s_done) break;
+    }
+    const unsigned long long prefix = s_prefix, mask = s_mask;
+    if (tid == 0) s_n = 0;
+    __syncthreads();
+    for (int i = c0 + tid; i < c1; i += DS_PART_NT) {
+        const unsigned long long u = ds_key(row[i], i);
+        if ((u & mask) >= prefix) {
+            const int at = atomicAdd(&s_n, 1);
+            if (at < k) o[at] = u;
+        }
+    }
+    for (int i = c + tid; i < k; i += DS_PART_NT) o[i] = 0ull;
+}
+
+extern "C" __global__ void __launch_bounds__(512)
+dsv41_ds_cands_merge(const float* __restrict__ lg, long long ld, int V, int k, int id0, int parts,
+                     const unsigned long long* __restrict__ part_keys, float* __restrict__ out) {
+    __shared__ unsigned long long key_sh[DS_MERGE_MAX];
+    const int tid = threadIdx.x;
+    const int r = blockIdx.x;
+    const float* row = lg + (long long)r * ld;
+    float* o = out + (long long)r * 2 * k;
+    const int total = parts * k;
+    int m = 1;
+    while (m < total) m <<= 1;
+    const unsigned long long* pk = part_keys + (long long)r * total;
+    for (int i = tid; i < m; i += blockDim.x) key_sh[i] = (i < total) ? pk[i] : 0ull;
+    __syncthreads();
+    for (int size = 2; size <= m; size <<= 1) {
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            for (int i = tid; i < m; i += blockDim.x) {
+                const int j = i ^ stride;
+                if (j > i) {
+                    const bool desc = (i & size) == 0;
+                    const unsigned long long a = key_sh[i], b = key_sh[j];
+                    if (desc ? a < b : a > b) { key_sh[i] = b; key_sh[j] = a; }
+                }
+            }
+            __syncthreads();
+        }
+    }
+    const int c = V < k ? V : k;
+    for (int i = tid; i < k; i += blockDim.x) {
+        if (i < c) {
+            const int col = (int)(0xFFFFFFFFull - (key_sh[i] & 0xFFFFFFFFull));
+            o[i] = row[col];
+            o[k + i] = __int_as_float(id0 + col);
+        } else {
+            o[i] = -__int_as_float(0x7F800000);
+            o[k + i] = __int_as_float(-1);
+        }
+    }
+}
+
+// First-position 6A Markov rescue (0043): rescores the parts*k (=512) partition union with Markov(anchor, cid)
+// for pos-0 rows (row_ids[r] != noise_tok), then transmits original unmodified base logits (0 extra RoCE, same ABI).
+extern "C" __global__ void __launch_bounds__(512)
+dsv41_ds_cands_merge_markov(const float* __restrict__ lg, long long ld, int V, int k, int id0, int parts,
+                            const unsigned long long* __restrict__ part_keys, float* __restrict__ out,
+                            const long long* __restrict__ row_ids, int noise_tok, int vocab,
+                            const unsigned short* __restrict__ w1, const unsigned short* __restrict__ w2, int R_mk) {
+    __shared__ unsigned long long key_sh[DS_MERGE_MAX];
+    __shared__ float s_w1[512];
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int r = blockIdx.x;
+    const float* row = lg + (long long)r * ld;
+    float* o = out + (long long)r * 2 * k;
+    const int total = parts * k;
+    int m = 1;
+    while (m < total) m <<= 1;
+    const unsigned long long* pk = part_keys + (long long)r * total;
+    for (int i = tid; i < m; i += blockDim.x) key_sh[i] = (i < total) ? pk[i] : 0ull;
+
+    const long long anc64 = row_ids ? row_ids[r] : -1LL;
+    const bool do_mk = (anc64 >= 0 && anc64 < (long long)vocab && (int)anc64 != noise_tok &&
+                        w1 != nullptr && w2 != nullptr && R_mk > 0 && R_mk <= 512);
+    if (do_mk) {
+        const unsigned short* w1row = w1 + anc64 * R_mk;
+        for (int j = tid; j < R_mk; j += blockDim.x) {
+            s_w1[j] = __uint_as_float((unsigned int)w1row[j] << 16);
+        }
+    }
+    __syncthreads();
+
+    if (do_mk) {
+        for (int i = warp; i < total; i += 16) {
+            const unsigned long long kk = key_sh[i];
+            if (kk == 0ull) continue;
+            const int col = (int)(0xFFFFFFFFull - (kk & 0xFFFFFFFFull));
+            const int cid = id0 + col;
+            if (cid < 0 || cid >= vocab) continue;
+            const unsigned short* w2row = w2 + (long long)cid * R_mk;
+            float acc = 0.f;
+            if (R_mk == 256) {
+                const uint4 v4 = *reinterpret_cast<const uint4*>(w2row + lane * 8);
+                const unsigned short* h8 = reinterpret_cast<const unsigned short*>(&v4);
+                const int br = lane * 8;
+#pragma unroll
+                for (int q = 0; q < 8; ++q) acc += s_w1[br + q] * __uint_as_float((unsigned int)h8[q] << 16);
+            } else {
+                for (int j = lane; j < R_mk; j += 32) acc += s_w1[j] * __uint_as_float((unsigned int)w2row[j] << 16);
+            }
+            for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, off);
+            if (lane == 0) {
+                key_sh[i] = ds_key(row[col] + acc, col);
+            }
+        }
+        __syncthreads();
+    }
+
+    for (int size = 2; size <= m; size <<= 1) {
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            for (int i = tid; i < m; i += blockDim.x) {
+                const int j = i ^ stride;
+                if (j > i) {
+                    const bool desc = (i & size) == 0;
+                    const unsigned long long a = key_sh[i], b = key_sh[j];
+                    if (desc ? a < b : a > b) { key_sh[i] = b; key_sh[j] = a; }
+                }
+            }
+            __syncthreads();
+        }
+    }
+    const int c = V < k ? V : k;
+    for (int i = tid; i < k; i += blockDim.x) {
+        if (i < c) {
+            const int col = (int)(0xFFFFFFFFull - (key_sh[i] & 0xFFFFFFFFull));
+            o[i] = row[col];
+            o[k + i] = __int_as_float(id0 + col);
+        } else {
+            o[i] = -__int_as_float(0x7F800000);
+            o[k + i] = __int_as_float(-1);
+        }
+    }
+}
+
 // pairs[r] = (f64 vals[r], f64 (cols[r] + id0)), a rank's best; one thread a row
 __global__ void __launch_bounds__(256) pick_pack_kernel(const float* __restrict__ vals, const long long* __restrict__ cols,
                                                         int n, long long id0, double* __restrict__ pairs) {
@@ -398,6 +583,25 @@ __global__ void __launch_bounds__(VS_NT) vs_choose_kernel(const float* __restric
         if (j == 0 || score > best_score) { best = j; best_score = score; }
     }
     out[r] = (long long)(0xFFFFFFFFull - (keys[best] & 0xFFFFFFFFull));
+}
+
+// Short-context exact visible-prefix selection (0050):
+// For end <= ratio * K, every visible compressed key [0, nvis) fits in K without scoring or top-k.
+// grid = (rows, 1, 1), block = (256, 1, 1).
+extern "C" __global__ void __launch_bounds__(256)
+dsv41_iota_vis(int* __restrict__ sel, int* __restrict__ cnt,
+               const long long* __restrict__ pos64, int rows, int K, int ratio) {
+    const int r = blockIdx.x;
+    if (r >= rows) return;
+    const int tid = threadIdx.x;
+    const long long q = pos64[r];
+    int nvis = (q >= 0 && ratio > 0) ? (int)((q + 1LL) / (long long)ratio) : 0;
+    if (nvis > K) nvis = K;
+    int* row = sel + (long long)r * K;
+    for (int j = tid; j < K; j += blockDim.x) {
+        row[j] = (j < nvis) ? j : -1;
+    }
+    if (tid == 0) cnt[r] = nvis;
 }
 
 }  // namespace dsv41_glue

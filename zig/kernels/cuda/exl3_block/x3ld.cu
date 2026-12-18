@@ -1,12 +1,6 @@
 // Copy of src/tensorfold/families/deepseek_v41/cuda/x3ld.cu (blob 5cd25f2cdf3c): sass_check.sh
 
-
-
-// DeepSeek-V4.1-Flash routed experts (TF_DSV41_EXPERT_LOADS=1): grouped EXL3 expert GEMV with a faster load path.
-
-// Same bits as grouped_kernel<CB, NT, 4, PF, LO, HI> at any row count; data movement changes (prologue, ring, PDL).
-
-// PROBE 3 (timing only, wrong results): no decode and no mma, the load path alone.
+// DeepSeek-V4.1-Flash routed experts (TF_DSV41_EXPERT_LOADS=1): sm_121 direct smem 32-bit funnelshift decode.
 
 #include "experts_grouped.cuh"
 #include "common/qmm_frag.cuh"
@@ -14,9 +8,8 @@
 
 namespace dsv41_x3ld {
 
-using tf_exl3x::decode_tile;
+using tf_exl3x::cb_pair;
 using tf_exl3x::Fmt;
-using tf_exl3x::LaneMap;
 using tf_exl3x::mma16816;
 
 constexpr int W = 4;   // warps a CTA: upstream's default_config, which fixes the K ranges
@@ -31,6 +24,78 @@ __device__ __forceinline__ uint32_t ldg_pair(const half* x, bool ok) {
 }
 
 __device__ __forceinline__ void pdl_wait() { qmm_frag::grid_wait(); }
+
+template <int K2>
+__host__ __device__ constexpr int stage_lane_words() {
+    int most = 0;
+    for (int l = 0; l < 32; ++l) {
+        const int first = (4 * l * K2 + (K2 >> 1) - 16 + 128 * K2) & 31;
+        const int span = Fmt<K2>::end(7) - Fmt<K2>::end(0) + 16;
+        const int need = first + span;
+        if (need > most) most = need;
+    }
+    return (most + 31) >> 5;
+}
+
+template <int D>
+__device__ __forceinline__ uint32_t win16(uint32_t hi, uint32_t mid, uint32_t lo) {
+    if constexpr (D == 0) return hi >> 16;
+    else if constexpr (D == 8) return __byte_perm(hi, 0u, 0x4421);
+    else if constexpr (D < 16) return (hi >> (16 - D)) & 0xffffu;
+    else if constexpr (D == 16) return hi & 0xffffu;
+    else if constexpr (D < 32) return __funnelshift_l(mid, hi, D) >> 16;
+    else if constexpr (D == 32) return mid >> 16;
+    else if constexpr (D == 40) return __byte_perm(mid, 0u, 0x4421);
+    else if constexpr (D < 48) return (mid >> (48 - D)) & 0xffffu;
+    else if constexpr (D == 48) return mid & 0xffffu;
+    else return __funnelshift_l(lo, mid, D - 32) >> 16;
+}
+
+template <int CB, int K2>
+__device__ __forceinline__ void decode_stage_tile(
+    const uint32_t* tile, int w0, int bit_off,
+    uint32_t (&b0)[2], uint32_t (&b1)[2]) {
+    constexpr int TW = Fmt<K2>::TW;
+    constexpr int LW2 = stage_lane_words<K2>();
+    static_assert(LW2 <= 4, "decode_stage_tile supports LW2 <= 4");
+    constexpr int E0 = Fmt<K2>::end(0);
+    constexpr int D7 = Fmt<K2>::end(7) - E0;
+    const int off = (K2 == 8) ? 20 : bit_off;
+    const uint32_t u0 = tile[w0];
+    const uint32_t u1 = tile[(w0 + 1 < TW) ? (w0 + 1) : 0];
+    const uint32_t hi = __funnelshift_l(u1, u0, off);
+    uint32_t mid = 0u, lo = 0u;
+    if constexpr (D7 > 16) {
+        if constexpr (LW2 > 2) {
+            const int w2 = (w0 + 2 < TW) ? (w0 + 2) : (w0 + 2 - TW);
+            const uint32_t u2 = tile[w2];
+            mid = __funnelshift_l(u2, u1, off);
+            if constexpr (D7 > 48) {
+                if constexpr (LW2 > 3) {
+                    const int w3 = (w0 + 3 < TW) ? (w0 + 3) : (w0 + 3 - TW);
+                    const uint32_t u3 = tile[w3];
+                    lo = __funnelshift_l(u3, u2, off);
+                } else {
+                    lo = u2 << off;
+                }
+            }
+        } else {
+            mid = u1 << off;
+        }
+    }
+    const uint32_t s0 = win16<Fmt<K2>::end(0) - E0>(hi, mid, lo);
+    const uint32_t s1 = win16<Fmt<K2>::end(1) - E0>(hi, mid, lo);
+    const uint32_t s2 = win16<Fmt<K2>::end(2) - E0>(hi, mid, lo);
+    const uint32_t s3 = win16<Fmt<K2>::end(3) - E0>(hi, mid, lo);
+    const uint32_t s4 = win16<Fmt<K2>::end(4) - E0>(hi, mid, lo);
+    const uint32_t s5 = win16<Fmt<K2>::end(5) - E0>(hi, mid, lo);
+    const uint32_t s6 = win16<Fmt<K2>::end(6) - E0>(hi, mid, lo);
+    const uint32_t s7 = win16<Fmt<K2>::end(7) - E0>(hi, mid, lo);
+    b0[0] = cb_pair<CB>(s0, s1);
+    b0[1] = cb_pair<CB>(s2, s3);
+    b1[0] = cb_pair<CB>(s4, s5);
+    b1[1] = cb_pair<CB>(s6, s7);
+}
 
 template <int K2, int NT>
 struct Step {
@@ -77,7 +142,10 @@ __device__ __forceinline__ void ld_tiles(const uint32_t* __restrict__ T, int NTI
 #pragma unroll
     for (int d = 0; d < PD; ++d) issue_a(d, d);
 
-    const LaneMap<K2> map(lane);
+    const int first_bit = 4 * lane * K2 + (K2 >> 1) - 16 + 128 * K2;
+    const int w0 = (K2 == 8) ? ((lane + 31) & 31) : ((first_bit >> 5) % S::TW);
+    const int bit_off = first_bit & 31;
+
     for (int kb = 0; kb < nkt; kb += PD) {                       // nkt % PD == 0 (host)
 #pragma unroll
         for (int d = 0; d < PD; ++d) {
@@ -91,12 +159,6 @@ __device__ __forceinline__ void ld_tiles(const uint32_t* __restrict__ T, int NTI
             }
             if (more) issue_w(d, s + PD);                        // the slot's registers are free again
             __syncwarp();
-            uint32_t w[NT][S::LW];
-#pragma unroll
-            for (int i = 0; i < NT; ++i)
-#pragma unroll
-                for (int l = 0; l < S::LW; ++l)
-                    w[i][l] = (S::TW % 32 == 0 || l * 32 + lane < S::TW) ? stage[i * S::TW + l * 32 + lane] : 0u;
             uint32_t a[4];
 #pragma unroll
             for (int j = 0; j < 4; ++j) a[j] = a_ring[d][j];
@@ -106,11 +168,14 @@ __device__ __forceinline__ void ld_tiles(const uint32_t* __restrict__ T, int NTI
                 if constexpr (PROBE == 3) {
                     uint32_t x = a[0] ^ a[1] ^ a[2] ^ a[3];
 #pragma unroll
-                    for (int l = 0; l < S::LW; ++l) x ^= w[i][l];
+                    for (int l = 0; l < S::LW; ++l) {
+                        const uint32_t wl = (S::TW % 32 == 0 || l * 32 + lane < S::TW) ? stage[i * S::TW + l * 32 + lane] : 0u;
+                        x ^= wl;
+                    }
                     acc[i][0][0] = __uint_as_float(__float_as_uint(acc[i][0][0]) ^ x);
                 } else {
                     uint32_t b0[2], b1[2];
-                    decode_tile<CB, K2>(w[i], map, lane, b0, b1);
+                    decode_stage_tile<CB, K2>(stage + i * S::TW, w0, bit_off, b0, b1);
                     mma16816(acc[i][0], a, b0);
                     mma16816(acc[i][1], a, b1);
                 }
@@ -120,7 +185,7 @@ __device__ __forceinline__ void ld_tiles(const uint32_t* __restrict__ T, int NTI
     __syncwarp();                                                // the staging area becomes red[warp] again
 }
 
-// Program (u, n block, (mat * SK + split) * MT + member tile): grouped_kernel<CB, NT, 4, *, LO, HI>'s work item.
+// Program (u, n block, (mat * SK + split) * MT + member tile): zero-spill PD=2 on K2<=8, PD=1 on K2>8.
 template <int CB, int NT, int PD, int LO, int HI, int PROBE>
 __device__ __forceinline__ void ld_body(
     const half* __restrict__ X0, const half* __restrict__ X1, const int64_t* __restrict__ TP0,
@@ -166,12 +231,13 @@ __device__ __forceinline__ void ld_body(
             for (int c = 0; c < 4; ++c) acc[i][h][c] = 0.f;
 
     switch (k2) {
-#define DSV41_X3LD_CASE(K2_)                                                                                      \
-    case K2_:                                                                                                    \
-        if constexpr (K2_ >= LO && K2_ <= HI)                                                                    \
-            ld_tiles<CB, K2_, NT, PD, PROBE>(T, NTILES, kt0, per_warp, nt0, X, K, rows_sh, stage, lane, acc);   \
-        else                                                                                                     \
-            __trap();                                                                                            \
+#define DSV41_X3LD_CASE(K2_)                                                                                            \
+    case K2_:                                                                                                          \
+        if constexpr (K2_ >= LO && K2_ <= HI)                                                                          \
+            ld_tiles<CB, K2_, NT, (((NT == 4 || NT == 8) && K2_ > 8) ? 1 : PD), PROBE>(               \
+                T, NTILES, kt0, per_warp, nt0, X, K, rows_sh, stage, lane, acc);                                       \
+        else                                                                                                           \
+            __trap();                                                                                                  \
         break;
         DSV41_X3LD_CASE(2)
         DSV41_X3LD_CASE(3)
@@ -193,7 +259,7 @@ __device__ __forceinline__ void ld_body(
             __trap();
     }
 
-    // grouped_kernel's reduction, verbatim: the warps' partial sums through shared memory, added in warp order
+    // grouped_kernel's reduction, vectorized by float4 in exact warp order (0 -> 1 -> 2 -> 3)
     const int g = lane >> 2, t = lane & 3;
 #pragma unroll
     for (int i = 0; i < NT; ++i)
@@ -206,14 +272,21 @@ __device__ __forceinline__ void ld_body(
             red[warp][g + 8][col + 1] = acc[i][h][3];
         }
     __syncthreads();
-    for (int idx = threadIdx.x; idx < 16 * NT * 16; idx += W * 32) {
-        const int row = idx / (NT * 16), col = idx % (NT * 16);
+    constexpr int N4 = NT * 4;
+    for (int idx4 = threadIdx.x; idx4 < 16 * N4; idx4 += W * 32) {
+        const int row = idx4 / N4, col = (idx4 % N4) * 4;
         const int r = rows_sh[row];
         if (r < 0) continue;
-        float s = red[0][row][col];
+        float4 s = *reinterpret_cast<const float4*>(&red[0][row][col]);
 #pragma unroll
-        for (int w = 1; w < W; ++w) s += red[w][row][col];
-        Z[(((size_t)mat * SK + split) * P + r) * N + nt0 * 16 + col] = s;
+        for (int w = 1; w < W; ++w) {
+            const float4 v = *reinterpret_cast<const float4*>(&red[w][row][col]);
+            s.x += v.x;
+            s.y += v.y;
+            s.z += v.z;
+            s.w += v.w;
+        }
+        *reinterpret_cast<float4*>(Z + (((size_t)mat * SK + split) * P + r) * N + nt0 * 16 + col) = s;
     }
 }
 

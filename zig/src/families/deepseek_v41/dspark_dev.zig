@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const cuda = @import("cuda");
+const dk = @import("dsv41_kernels");
 const tp = @import("tp");
 const calls = @import("block_calls.zig");
 const run = @import("run.zig");
@@ -49,6 +50,8 @@ pub const Dev = struct {
     conf: bool,
     send: cuda.DeviceBuffer,
     gathered: cuda.DeviceBuffer,
+    /// 2-stage parallel ds_cands partition keys scratch: [rows_max, 8, k] u64
+    cands_scr: cuda.DeviceBuffer,
     /// pinned: gathered fp32 [rows_max][W][2 k] region-major, then the head hidden bf16 [rows_max][D]
     host: cuda.HostBuffer,
     done: cuda.Event,
@@ -75,6 +78,8 @@ pub const Dev = struct {
         errdefer send.free();
         var gathered = try cuda.DeviceBuffer.alloc(d, pk * W);
         errdefer gathered.free();
+        var cands_scr = try cuda.DeviceBuffer.alloc(d, rows_max * 8 * k * 8);
+        errdefer cands_scr.free();
         var host = try cuda.HostBuffer.alloc(d, pk * W + 2 * rows_max * hidden);
         errdefer host.free();
         var done = try cuda.Event.init(d, false);
@@ -98,6 +103,7 @@ pub const Dev = struct {
             .conf = conf,
             .send = send,
             .gathered = gathered,
+            .cands_scr = cands_scr,
             .host = host,
             .done = done,
             .agreement = agreement,
@@ -124,6 +130,7 @@ pub const Dev = struct {
         x.cache.deinit();
         x.send.free();
         x.gathered.free();
+        x.cands_scr.free();
         x.host.free();
         x.done.deinit();
         x.agreement.deinit();
@@ -157,14 +164,45 @@ pub const Dev = struct {
         const ops = r.kernels.others(r.stream);
         const send = x.send.ptr + at * 2 * k * 4;
         const dst = x.gathered.ptr + at * 2 * k * 4 * x.world;
-        try ops.dsCandidates(try r.tensorAddr(logits_t), V, rows, V, k, x.vocab_lo, send);
+        const scr = x.cands_scr.ptr + at * 8 * k * 8;
+        const rescue_on = blk: {
+            const raw = std.c.getenv("TF_DSV41_MARKOV_RESCUE") orelse break :blk true;
+            const s = std.mem.span(raw);
+            if (s.len == 0) break :blk true;
+            break :blk !(std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false") or std.mem.eql(u8, s, "off"));
+        };
+        const row_ids = if (x.active == .graphs and rescue_on) r.addressOf("w.ds.i64") else null;
+        const mw1 = if (row_ids != null) r.weights.get("dspark.markov.w1") else null;
+        const mw2 = if (row_ids != null) r.weights.get("dspark.markov.w2") else null;
+        const vocab_est: usize = V * x.world;
+        const mk_rank: usize = if (mw1 != null and mw2 != null and vocab_est > 0 and mw1.?.len == mw2.?.len) mw1.?.len / (2 * vocab_est) else 0;
+        if (row_ids != null and mw1 != null and mw2 != null and mk_rank > 0 and mk_rank <= 512 and mk_rank * 2 * vocab_est == mw1.?.len) {
+            try ops.dsCandidatesFastMarkov(try r.tensorAddr(logits_t), V, rows, V, k, x.vocab_lo, scr, send, row_ids.?, 128799, @intCast(vocab_est), mw1.?.ptr, mw2.?.ptr, @intCast(mk_rank));
+        } else {
+            try ops.dsCandidatesFast(try r.tensorAddr(logits_t), V, rows, V, k, x.vocab_lo, scr, send);
+        }
         try x.comm.allGather(send, dst, rows * 2 * k, .f32, r.stream.handle);
         if (x.chain) |ch| try ch.layout(r, x.gathered.ptr, x.world, rows, k, at, try r.tensorAddr(hid_t));
-        try r.d.check(r.d.api.cuMemcpyDtoHAsync_v2(x.host.bytes.ptr + at * 2 * k * 4 * x.world, dst, pk * x.world, r.stream.handle), "cuMemcpyDtoHAsync");
-        if (x.conf) {
-            const ho = x.rows_max * 2 * k * 4 * x.world + at * 2 * x.hidden;
-            try r.d.check(r.d.api.cuMemcpyDtoHAsync_v2(x.host.bytes.ptr + ho, try r.tensorAddr(hid_t), 2 * rows * x.hidden, r.stream.handle), "cuMemcpyDtoHAsync");
+        // Skip baking 220+ KiB diagnostic DtoH copies into steady-state cached pass graphs when device chain is active.
+        // Check passes (active == .device) keep the copy; Chain check rounds & fallback download explicitly outside the graph.
+        if (x.active != .graphs or x.chain == null or x.chain.?.off) {
+            try r.d.check(r.d.api.cuMemcpyDtoHAsync_v2(x.host.bytes.ptr + at * 2 * k * 4 * x.world, dst, pk * x.world, r.stream.handle), "cuMemcpyDtoHAsync");
+            if (x.conf) {
+                const ho = x.rows_max * 2 * k * 4 * x.world + at * 2 * x.hidden;
+                try r.d.check(r.d.api.cuMemcpyDtoHAsync_v2(x.host.bytes.ptr + ho, try r.tensorAddr(hid_t), 2 * rows * x.hidden, r.stream.handle), "cuMemcpyDtoHAsync");
+            }
         }
+    }
+
+    /// On-demand host download of gathered candidates and head hidden (outside pass graphs, for check/tree/fallback).
+    pub fn downloadHost(x: *Dev, total_rows: usize) !void {
+        const k = x.k;
+        const pk = total_rows * 2 * k * 4 * x.world;
+        try x.d.check(x.d.api.cuMemcpyDtoHAsync_v2(x.host.bytes.ptr, x.gathered.ptr, pk, x.stream.handle), "cuMemcpyDtoHAsync");
+        if (x.conf) if (x.chain) |ch| {
+            const ho = x.rows_max * 2 * k * 4 * x.world;
+            try x.d.check(x.d.api.cuMemcpyDtoHAsync_v2(x.host.bytes.ptr + ho, ch.bufs[2].ptr, 2 * total_rows * x.hidden, x.stream.handle), "cuMemcpyDtoHAsync");
+        };
     }
 
     /// After the round's launches: one event the host waits on.
@@ -254,7 +292,7 @@ pub const Dev = struct {
 
     /// The device buffers a graphed pass bakes in besides the runner's roles.
     pub fn words(x: *const Dev, out: []u64) usize {
-        const w = [_]u64{ x.send.ptr, x.gathered.ptr, @intFromPtr(x.host.bytes.ptr), @intFromPtr(x.stage.bytes.ptr) };
+        const w = [_]u64{ x.send.ptr, x.gathered.ptr, x.cands_scr.ptr, @intFromPtr(x.host.bytes.ptr), @intFromPtr(x.stage.bytes.ptr) };
         @memcpy(out[0..w.len], &w);
         var m: usize = w.len;
         if (x.chain) |ch| for (ch.bufs) |b| {
@@ -309,6 +347,15 @@ pub const Chain = struct {
     /// the check rounds' drafts (host chain over the same candidates) and how many differ from the device's
     checked: u64 = 0,
     differ: u64 = 0,
+    /// Native CUDA chain kernel (TF_DSV41_DRAFT_CHAIN_CUDA, default 1): reads gathered directly (no 2D copies).
+    cuda_fns: ?dk.sampling.Functions = null,
+    slots_dev: ?cuda.DeviceBuffer = null,
+    slots_host: ?cuda.HostBuffer = null,
+    margin_dev: ?cuda.DeviceBuffer = null,
+    emc_dev: ?cuda.DeviceBuffer = null,
+    emc_host: ?cuda.HostBuffer = null,
+    has_margin: bool = false,
+    has_emc: bool = false,
 
     /// Rounds whose drafts are also chained on the host and compared (the device path's own check passes come first).
     pub const check_rounds = 8;
@@ -335,20 +382,68 @@ pub const Chain = struct {
         errdefer for (bufs[0..made]) |*b| b.free();
         for (&bufs, sizes) |*b, sz| {
             b.* = try cuda.DeviceBuffer.alloc(r.d, @max(sz, 256));
-            try b.fill8(0, null);
             made += 1;
+            try b.fill8(0, null);
         }
-        x.* = .{ .gpa = gpa, .d = r.d, .n = n, .slots = slots, .c = c, .hidden = hidden, .conf = conf, .bufs = bufs, .host = try cuda.HostBuffer.alloc(r.d, hostBytes(n, slots)), .arena = std.heap.ArenaAllocator.init(gpa) };
+        var host = try cuda.HostBuffer.alloc(r.d, hostBytes(n, slots));
+        errdefer host.free();
+        x.* = .{ .gpa = gpa, .d = r.d, .n = n, .slots = slots, .c = c, .hidden = hidden, .conf = conf, .bufs = bufs, .host = host, .arena = std.heap.ArenaAllocator.init(gpa) };
         for (roles, bufs) |role, b| try r.external(role, b.ptr);
+        const want_cuda = @import("sys").environment.read(bool, "TF_DSV41_DRAFT_CHAIN_CUDA", true) catch true;
+        if (want_cuda and dk.sampling.available and c <= 128 and n <= 16) {
+            if (dk.sampling.Functions.load(r.d)) |fns_val| {
+                var fns = fns_val;
+                if (fns.draft_chain_fn != null) {
+                    const sb = slots * @sizeOf(dk.sampling.Functions.DraftChainSlot);
+                    var sd = cuda.DeviceBuffer.alloc(r.d, @max(sb, 256)) catch null;
+                    var sh = if (sd != null) (cuda.HostBuffer.alloc(r.d, @max(sb, 256)) catch null) else null;
+                    // Single contiguous device output buffer [draft, conf, margin] matching x.host results layout for 1 DtoH copy.
+                    const md = if (sh != null) (cuda.DeviceBuffer.alloc(r.d, @max(3 * 4 * slots * n, 256)) catch null) else null;
+                    if (sd != null and sh != null and md != null) {
+                        x.cuda_fns = fns;
+                        x.slots_dev = sd;
+                        x.slots_host = sh;
+                        x.margin_dev = md;
+                        const eb = slots * n * @sizeOf(dk.sampling.Functions.EmcProposal);
+                        var ed = cuda.DeviceBuffer.alloc(r.d, @max(eb, 256)) catch null;
+                        var eh = if (ed != null) (cuda.HostBuffer.alloc(r.d, @max(eb, 256)) catch null) else null;
+                        if (ed != null and eh != null) {
+                            x.emc_dev = ed;
+                            x.emc_host = eh;
+                        } else {
+                            if (eh) |*b| b.free();
+                            if (ed) |*b| b.free();
+                        }
+                        std.log.scoped(.dsv41).info("draft chain: native CUDA kernel enabled (direct gathered read, 0 layout 2D copies, Gumbel margins, EMC={})", .{dk.sampling.Functions.emcEnabled() and x.emc_dev != null});
+                    } else {
+                        if (sh) |*b| b.free();
+                        if (sd) |*b| b.free();
+                        fns.unload();
+                    }
+                } else {
+                    fns.unload();
+                }
+            } else |_| {}
+        }
         return x;
     }
 
     fn hostBytes(n: usize, slots: usize) usize {
-        return slots * (32 + 4 + 12) + 2 * slots * n * 4;
+        return slots * (32 + 4 + 12) + 3 * slots * n * 4;
+    }
+
+    pub fn useCuda(x: *const Chain) bool {
+        return x.cuda_fns != null;
     }
 
     pub fn deinit(x: *Chain) void {
         if (x.stats.rounds + x.stats.failed > 0) std.log.scoped(.dsv41).info("draft chain on the device: {d} rounds, {d} slots, {d} failed launches", .{ x.stats.rounds, x.stats.slots, x.stats.failed });
+        if (x.cuda_fns) |*f| f.unload();
+        if (x.slots_dev) |*b| b.free();
+        if (x.slots_host) |*b| b.free();
+        if (x.margin_dev) |*b| b.free();
+        if (x.emc_dev) |*b| b.free();
+        if (x.emc_host) |*b| b.free();
         for (&x.bufs) |*b| b.free();
         x.host.free();
         x.arena.deinit();
@@ -357,17 +452,19 @@ pub const Chain = struct {
 
     /// ds_out's part (graphable): the region at round row `at` as cand / cval rows, the head hidden kept at those rows.
     pub fn layout(x: *Chain, r: *run.Runner, gathered: u64, world: usize, rows: usize, k: usize, at: usize, hid: u64) !void {
-        var cs: [32]Copy2D = undefined;
-        for (reorder(world, rows, k, at, &cs)) |cp| {
-            const p: cuda.abi.Memcpy2D = .{
-                .src = gathered + cp.src,
-                .src_pitch = cp.src_pitch,
-                .dst = (if (cp.ids) x.bufs[0].ptr else x.bufs[1].ptr) + cp.dst,
-                .dst_pitch = cp.dst_pitch,
-                .width = cp.width,
-                .height = cp.height,
-            };
-            try r.d.check(r.d.api.cuMemcpy2DAsync_v2(&p, r.stream.handle), "cuMemcpy2DAsync");
+        if (!x.useCuda()) {
+            var cs: [32]Copy2D = undefined;
+            for (reorder(world, rows, k, at, &cs)) |cp| {
+                const p: cuda.abi.Memcpy2D = .{
+                    .src = gathered + cp.src,
+                    .src_pitch = cp.src_pitch,
+                    .dst = (if (cp.ids) x.bufs[0].ptr else x.bufs[1].ptr) + cp.dst,
+                    .dst_pitch = cp.dst_pitch,
+                    .width = cp.width,
+                    .height = cp.height,
+                };
+                try r.d.check(r.d.api.cuMemcpy2DAsync_v2(&p, r.stream.handle), "cuMemcpy2DAsync");
+            }
         }
         if (x.conf) try r.d.check(r.d.api.cuMemcpyDtoDAsync_v2(x.bufs[2].ptr + at * x.hidden * 2, hid, rows * x.hidden * 2, r.stream.handle), "cuMemcpyDtoDAsync");
     }
@@ -386,22 +483,71 @@ pub const Chain = struct {
     }
 
     /// The round's chain after its passes on the runner's stream; false: not launched (off, or failed: host chain).
-    pub fn launch(x: *Chain, r: *run.Runner, cfg: anytype, w: anytype, o: anytype, anchors: []const u32, params: []const dspark.Params) !bool {
+    pub fn launch(x: *Chain, r: *run.Runner, cfg: anytype, w: anytype, o: anytype, gathered: u64, world: usize, k: usize, group: usize, anchors: []const u32, params: []const dspark.Params) !bool {
         const S = anchors.len;
         x.launched = 0;
         if (x.off or S == 0) return false;
         if (S > x.slots) return error.Slots;
-        const a = stageArgs(x.host.bytes, x.slots, anchors, params);
-        x.issue(r, cfg, w, o, S, a) catch |e| {
-            x.off = true;
-            x.stats.failed += 1;
-            std.log.err("draft chain on the device: the launch failed ({t}); the host's chain from here on", .{e});
-            return false;
-        };
+        if (x.useCuda() and cfg.dspark_markov_rank <= 512) {
+            x.has_margin = true;
+            x.issueNative(r, cfg, gathered, world, k, group, anchors, params) catch |e| {
+                x.off = true;
+                x.has_margin = false;
+                x.stats.failed += 1;
+                std.log.err("draft chain on the device (CUDA): the launch failed ({t}); the host's chain from here on", .{e});
+                return false;
+            };
+        } else {
+            x.has_margin = false;
+            const a = stageArgs(x.host.bytes, x.slots, anchors, params);
+            x.issue(r, cfg, w, o, S, a) catch |e| {
+                x.off = true;
+                x.stats.failed += 1;
+                std.log.err("draft chain on the device: the launch failed ({t}); the host's chain from here on", .{e});
+                return false;
+            };
+        }
         x.launched = S;
         x.stats.rounds += 1;
         x.stats.slots += S;
         return true;
+    }
+
+    fn issueNative(x: *Chain, r: *run.Runner, cfg: anytype, gathered: u64, world: usize, k: usize, group: usize, anchors: []const u32, params: []const dspark.Params) !void {
+        const S = anchors.len;
+        const s = r.stream.handle;
+        const SlotT = dk.sampling.Functions.DraftChainSlot;
+        const hs: []SlotT = @alignCast(std.mem.bytesAsSlice(SlotT, x.slots_host.?.bytes[0 .. S * @sizeOf(SlotT)]));
+        for (anchors, params, 0..) |an, p, j| {
+            hs[j] = .{
+                .seed = p.seed,
+                .pos0 = p.pos0,
+                .anchor = @intCast(an),
+                .top_k = @intCast(p.top_k),
+                .sampled = @intFromBool(p.sampled),
+                .temp = p.temperature,
+                .top_p = p.top_p,
+                .min_p = p.min_p,
+            };
+        }
+        try cuda.DeviceBuffer.uploadAsync(x.slots_dev.?, 0, std.mem.sliceAsBytes(hs), s);
+        const w1 = (r.weights.get("dspark.markov.w1") orelse return error.NoWeight).ptr;
+        const w2 = (r.weights.get("dspark.markov.w2") orelse return error.NoWeight).ptr;
+        const cw: u64 = if (x.conf) (r.weights.get("dspark.conf") orelse return error.NoWeight).ptr else 0;
+        const m_stride: usize = x.slots * x.n;
+        const out_base = x.margin_dev.?.ptr;
+        const out_draft = out_base;
+        const out_conf = out_base + 4 * m_stride;
+        const out_margin = out_base + 8 * m_stride;
+        const use_emc = dk.sampling.Functions.emcEnabled() and x.emc_dev != null and x.emc_host != null;
+        const out_emc: u64 = if (use_emc) x.emc_dev.?.ptr else 0;
+        x.has_emc = use_emc;
+        try x.cuda_fns.?.draftChain(r.stream, gathered, world, k, x.n, group, S, w1, w2, x.bufs[2].ptr, cw, x.hidden, cfg.dspark_markov_rank, x.conf, x.slots_dev.?.ptr, out_draft, out_conf, out_margin, out_emc);
+        const res = x.results();
+        try r.d.check(r.d.api.cuMemcpyDtoHAsync_v2(@ptrCast(res.draft.ptr), out_base, 12 * m_stride, s), "cuMemcpyDtoHAsync");
+        if (use_emc) {
+            try r.d.check(r.d.api.cuMemcpyDtoHAsync_v2(x.emc_host.?.bytes.ptr, out_emc, S * x.n * @sizeOf(dk.sampling.Functions.EmcProposal), s), "cuMemcpyDtoHAsync");
+        }
     }
 
     fn issue(x: *Chain, r: *run.Runner, cfg: anytype, w: anytype, o: anytype, S: usize, a: Args) !void {
@@ -431,14 +577,22 @@ pub const Chain = struct {
         return .{ .ipar = std.mem.sliceAsBytes(ipar[0 .. 4 * S]), .anchor = std.mem.sliceAsBytes(anchor[0..S]), .fpar = std.mem.sliceAsBytes(fpar[0 .. 3 * S]) };
     }
 
-    /// The pinned results (valid after the round's event): draft int32 [slots][n], conf fp32 [slots][n].
-    pub fn results(x: *const Chain) struct { draft: []i32, conf: []f32 } {
+    /// The pinned results (valid after the round's event): draft int32 [slots][n], conf fp32 [slots][n], margin fp32 [slots][n].
+    pub fn results(x: *const Chain) struct { draft: []i32, conf: []f32, margin: []f32 } {
         const base = x.slots * 48;
         const m = x.slots * x.n;
         return .{
             .draft = @alignCast(std.mem.bytesAsSlice(i32, x.host.bytes[base..][0 .. 4 * m])),
             .conf = @alignCast(std.mem.bytesAsSlice(f32, x.host.bytes[base + 4 * m ..][0 .. 4 * m])),
+            .margin = @alignCast(std.mem.bytesAsSlice(f32, x.host.bytes[base + 8 * m ..][0 .. 4 * m])),
         };
+    }
+
+    pub fn emcResults(x: *const Chain) ?[]dk.sampling.Functions.EmcProposal {
+        if (!x.has_emc) return null;
+        const eh = x.emc_host orelse return null;
+        const m = x.slots * x.n;
+        return @alignCast(std.mem.bytesAsSlice(dk.sampling.Functions.EmcProposal, eh.bytes[0 .. m * @sizeOf(dk.sampling.Functions.EmcProposal)]));
     }
 };
 

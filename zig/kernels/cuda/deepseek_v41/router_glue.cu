@@ -39,7 +39,9 @@ __device__ __forceinline__ void group_rows(const int* pick, int* uids, int* ucou
         if (e >= 0 && e < E) atomicAdd(count + e, 1);
     }
     __syncthreads();
-    const int used = tid < E && count[tid] > 0;
+    const int sh_e = E - 1;
+    const int sh_used = (E > 0 && count[sh_e] > 0) ? 1 : 0;
+    const int used = tid < sh_e && count[tid] > 0;
     int inc = used;
 #pragma unroll
     for (int o = 1; o < 32; o <<= 1) {
@@ -57,13 +59,17 @@ __device__ __forceinline__ void group_rows(const int* pick, int* uids, int* ucou
             if (lane >= o) s += x;
         }
         warp_tot[lane] = s - v;
-        if (lane == 31) ucount[0] = s;
+        if (lane == 31) ucount[0] = s + sh_used;
     }
     __syncthreads();
     if (used) {
-        const int p = warp_tot[warp] + inc - used;
+        const int p = sh_used + warp_tot[warp] + inc - used;
         uids[p] = tid;
         place[tid] = p;
+    }
+    if (tid == 0 && sh_used) {
+        uids[0] = sh_e;
+        place[sh_e] = 0;
     }
     __syncthreads();
     if (tid < n) {
@@ -74,7 +80,7 @@ __device__ __forceinline__ void group_rows(const int* pick, int* uids, int* ucou
             if (rank < maxm) members[(size_t)place[e] * maxm + rank] = (tid / slots) * 32 + tid % slots;
         }
     }
-    if (used)
+    if (tid < E && count[tid] > 0)
         for (int j = count[tid]; j < maxm; ++j) members[(size_t)place[tid] * maxm + j] = -1;
 }
 }  // namespace dsv41_router_glue

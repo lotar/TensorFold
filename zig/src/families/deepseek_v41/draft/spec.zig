@@ -103,13 +103,15 @@ pub const Spec = struct {
     /// its proposals, in launch order (sized for every slot)
     drafts: []u32,
     conf: []f32,
+    margin: []f32,
+    emc: []iface.EmcProposal,
     cand: []i32,
     base: []f32,
     trees: bool = false, // the live pass gathered candidates and base logits
     stats: Stats = .{},
 
     pub fn init(gpa: Allocator, settings: Settings, slots: usize, block: usize, candidates: usize) !Spec {
-        var s: Spec = .{ .gpa = gpa, .settings = settings, .block = block, .cands = candidates, .rate = &.{}, .skipped = &.{}, .gen = &.{}, .wins = &.{}, .asks = &.{}, .drafts = &.{}, .conf = &.{}, .cand = &.{}, .base = &.{} };
+        var s: Spec = .{ .gpa = gpa, .settings = settings, .block = block, .cands = candidates, .rate = &.{}, .skipped = &.{}, .gen = &.{}, .wins = &.{}, .asks = &.{}, .drafts = &.{}, .conf = &.{}, .margin = &.{}, .emc = &.{}, .cand = &.{}, .base = &.{} };
         errdefer s.deinit();
         s.rate = try gpa.alloc(f64, slots);
         @memset(s.rate, 1.0);
@@ -122,6 +124,10 @@ pub const Spec = struct {
         s.asks = try gpa.alloc(iface.Ask, slots);
         s.drafts = try gpa.alloc(u32, slots * block);
         s.conf = try gpa.alloc(f32, slots * block);
+        s.margin = try gpa.alloc(f32, slots * block);
+        @memset(s.margin, -1.0);
+        s.emc = try gpa.alloc(iface.EmcProposal, slots * block);
+        @memset(s.emc, .{});
         s.cand = try gpa.alloc(i32, slots * block * candidates);
         s.base = try gpa.alloc(f32, slots * block * candidates);
         return s;
@@ -136,6 +142,8 @@ pub const Spec = struct {
         gpa.free(s.asks);
         gpa.free(s.drafts);
         gpa.free(s.conf);
+        gpa.free(s.margin);
+        gpa.free(s.emc);
         gpa.free(s.cand);
         gpa.free(s.base);
     }
@@ -241,6 +249,8 @@ pub const Spec = struct {
         for (out, 0..) |*p, i| p.* = .{
             .drafts = s.drafts[i * b ..][0..b],
             .conf = s.conf[i * b ..][0..b],
+            .margin = s.margin[i * b ..][0..b],
+            .emc = s.emc[i * b ..][0..b],
             .cand = if (trees) s.cand[i * b * c ..][0 .. b * c] else null,
             .base = if (trees) s.base[i * b * c ..][0 .. b * c] else null,
         };
@@ -320,6 +330,8 @@ pub const Spec = struct {
             } else unreachable;
             @memcpy(o.drafts[0..b], s.drafts[i * b ..][0..b]);
             @memcpy(o.conf[0..b], s.conf[i * b ..][0..b]);
+            if (o.margin) |mg| @memcpy(mg[0..b], s.margin[i * b ..][0..b]);
+            if (o.emc) |em| @memcpy(em[0..b], s.emc[i * b ..][0..b]);
             if (o.cand) |cd| @memcpy(cd[0 .. b * c], s.cand[i * b * c ..][0 .. b * c]);
             if (o.base) |bs| @memcpy(bs[0 .. b * c], s.base[i * b * c ..][0 .. b * c]);
         }

@@ -15,6 +15,8 @@ const rows_mod = @import("dspark_rows.zig");
 const ph = @import("phases.zig");
 const gpu_device = @import("dspark_gpu_device.zig");
 
+const malloc_trim_fn = @extern(?*const fn (usize) callconv(.c) c_int, .{ .name = "malloc_trim", .linkage = .weak });
+
 pub const Error = error{ Slots, NotAPrefix, NoWeight, CandidateWidth, BadCandidates };
 
 pub const GpuPass = struct {
@@ -83,10 +85,12 @@ pub const GpuPass = struct {
         const k: u32 = @min(64, 128 / world);
         const rank = cfg.dspark_markov_rank;
         const V: usize = cfg.vocab;
-        const w1 = try gpa.alloc(u16, V * rank);
-        errdefer if (!assembled) gpa.free(w1);
-        const w2 = try gpa.alloc(u16, V * rank);
-        errdefer if (!assembled) gpa.free(w2);
+        const mode = try dsd.modeFromEnv();
+        const eager_host_markov = mode == .host or r.kernels.others(r.stream).f.ds_cands == null;
+        const w1: []u16 = if (eager_host_markov) try gpa.alloc(u16, V * rank) else &.{};
+        errdefer if (!assembled and w1.len > 0) gpa.free(w1);
+        const w2: []u16 = if (eager_host_markov) try gpa.alloc(u16, V * rank) else &.{};
+        errdefer if (!assembled and w2.len > 0) gpa.free(w2);
         var conf: ?[]f32 = null;
         errdefer if (!assembled) {
             if (conf) |c| gpa.free(c);
@@ -134,8 +138,12 @@ pub const GpuPass = struct {
         try @import("construction.zig").attach(f, x, Drop.run);
         registered = true;
         errdefer @import("construction.zig").failed(f, x);
-        try fetch(r, "dspark.markov.w1", std.mem.sliceAsBytes(w1));
-        try fetch(r, "dspark.markov.w2", std.mem.sliceAsBytes(w2));
+        if (eager_host_markov) {
+            try fetch(r, "dspark.markov.w1", std.mem.sliceAsBytes(w1));
+            try fetch(r, "dspark.markov.w2", std.mem.sliceAsBytes(w2));
+        } else if (!quiet) {
+            std.log.scoped(.dsv41).info("dspark: lazy host markov mirror ({d} MiB deferred until host fallback/check)", .{(2 * V * rank * 2) >> 20});
+        }
         if (conf) |c| try fetch(r, "dspark.conf", std.mem.sliceAsBytes(c));
         x.pass_calls = try emit.emitPass(x.arena.allocator(), cfg, f.widths, f.opts, n);
         x.head = x.pass_calls.len;
@@ -143,7 +151,6 @@ pub const GpuPass = struct {
             x.head = i;
         };
         var publish_pick = false;
-        const mode = try dsd.modeFromEnv();
         if (mode != .host) {
             if (r.kernels.others(r.stream).f.ds_cands == null) {
                 if (!quiet) std.log.scoped(.dsv41).warn("draft graphs: TF_DSV41_DRAFT_GRAPHS set, but the glue fatbin has no ds_cands kernel: the host step", .{});
@@ -192,8 +199,8 @@ pub const GpuPass = struct {
         }
         if (x.send) |*b| b.free();
         if (x.gathered) |*b| b.free();
-        gpa.free(x.w1);
-        gpa.free(x.w2);
+        if (x.w1.len > 0) gpa.free(x.w1);
+        if (x.w2.len > 0) gpa.free(x.w2);
         if (x.conf) |c| gpa.free(c);
         gpa.free(x.h64);
         gpa.free(x.h32);
@@ -270,8 +277,42 @@ pub const GpuPass = struct {
         self(p).armed = null;
     }
 
+    /// Lazily download the host copies of `dspark.markov.w1`/`w2` (126 MiB) only when CPU chain code needs them.
+    pub fn ensureHostMarkov(x: *GpuPass) !void {
+        if (x.w1.len > 0 and x.w2.len > 0) return;
+        const elems: usize = @as(usize, x.f.cfg.vocab) * x.f.cfg.dspark_markov_rank;
+        const w1 = try x.gpa.alloc(u16, elems);
+        errdefer x.gpa.free(w1);
+        const w2 = try x.gpa.alloc(u16, elems);
+        errdefer x.gpa.free(w2);
+        try fetch(x.f.runner, "dspark.markov.w1", std.mem.sliceAsBytes(w1));
+        try fetch(x.f.runner, "dspark.markov.w2", std.mem.sliceAsBytes(w2));
+        x.w1 = w1;
+        x.w2 = w2;
+        x.markov.w1 = w1;
+        x.markov.w2 = w2;
+    }
+
+    /// Release the 126 MiB anonymous host Markov mirror and trim glibc heap once GPU chain verification/fallback finishes.
+    pub fn releaseHostMarkov(x: *GpuPass) void {
+        if (x.w1.len == 0 and x.w2.len == 0) return;
+        const bytes = (x.w1.len + x.w2.len) * 2;
+        if (x.w1.len > 0) x.gpa.free(x.w1);
+        if (x.w2.len > 0) x.gpa.free(x.w2);
+        x.w1 = &.{};
+        x.w2 = &.{};
+        x.markov.w1 = &.{};
+        x.markov.w2 = &.{};
+        if (@import("builtin").os.tag == .linux) {
+            if (malloc_trim_fn) |trim| _ = trim(0);
+        }
+        if (!quiet) std.log.scoped(.dsv41).info("dspark: released host markov mirror ({d} MiB freed)", .{bytes >> 20});
+    }
+
     fn heads(p: *anyopaque) ?dspark.Markov {
-        return self(p).markov;
+        const x = self(p);
+        x.ensureHostMarkov() catch return null;
+        return x.markov;
     }
 
     /// `rows`: the taps' rows (window or prompt row indices, the last `window` kept), landing at start ..; contiguous.
@@ -295,6 +336,7 @@ pub const GpuPass = struct {
 
     /// An ingest of rows on the device without draining the stream: the position as a memset (setPos), then launches.
     pub fn ingestAsync(x: *GpuPass, start: u64, row0: u32, n: u32) !void {
+        try x.f.ensureRope(start, start + n);
         const r = x.f.runner;
         const pos: i32 = @intCast(start);
         try setPos(r.d, r.addressOf("w.ds.pos") orelse return error.Unbound, pos, r.stream);
@@ -314,6 +356,7 @@ pub const GpuPass = struct {
         }
         const r = x.f.runner;
         try r.stream.synchronize();
+        try x.f.ensureRope(start, start + n);
         const pos: i32 = @intCast(start);
         try setPos(r.d, r.addressOf("w.ds.pos") orelse return error.Unbound, pos, r.stream);
         var la = std.heap.ArenaAllocator.init(x.gpa);
@@ -394,6 +437,8 @@ pub const GpuPass = struct {
         defer scratch.deinit();
         const tc = ph.start(x.f.phases, .@"draft.chain");
         defer tc.stop();
+        try x.ensureHostMarkov();
+        defer if (x.dev != null) x.releaseHostMarkov();
         try dspark.chain(scratch.allocator(), x.markov, x.cand, x.cval, c, a.anchor, a.params, if (x.conf != null) x.hid else null, out[0].drafts, out[0].conf);
         // trees (lanes' siblings): the gathered candidates and base logits [block][world x k]
         if (out[0].cand) |cd| {
@@ -428,6 +473,7 @@ pub const GpuPass = struct {
 
     /// The pass's statics on the device, and its glue in place.
     fn stagePass(x: *GpuPass, anchor: u32, start: u64) !void {
+        try x.f.ensureRope(start, start + @as(u64, @intCast(x.f.cfg.dspark_block)));
         const r = x.f.runner;
         try r.stream.synchronize();
         x.fillStatics(anchor, start, x.h64, x.h32);

@@ -37,6 +37,9 @@ pub const State = struct {
     layers: []const u32 = &.{},
     moe: usize = 0,
     layer: u32 = 0,
+    pf_pick_dev: u64 = 0,
+    pf_pick_count: usize = 0,
+    pf_rows: usize = 0,
     /// TF_DSV41_PREFETCH_AHEAD: the next segment's Engram reads issued before this one runs
     ahead: bool = false,
     /// long prompts' buffers (longpf.zig)
@@ -47,6 +50,8 @@ pub const State = struct {
     /// TF_DSV41_PF_4K: 4,096-row segments in the prefill's own workspace (`K4`); the forward's plan stays 2,048 rows
     k4: bool = false,
     k4ws: K4 = .{},
+    /// Sequential layer-major multi-segment prefill carrier bank (forward_prefill_lm.zig)
+    lm: @import("forward_prefill_lm.zig").Bank = .{},
     /// the prompt call may use the workspace (every rank's MemAvailable above the floor); false: 2,048-row segments
     ws_ok: bool = true,
     ws_fallbacks: u64 = 0,
@@ -64,6 +69,7 @@ pub const State = struct {
     pub fn deinit(s: *State, gpa: std.mem.Allocator) void {
         s.long.deinit(gpa);
         s.long_b.deinit(gpa);
+        s.lm.deinit(gpa);
         if (s.k4ws.buf) |*b| b.free();
         if (s.k4ws.send) |*b| b.free();
         if (s.k4ws.gathered) |*b| b.free();
@@ -87,9 +93,11 @@ pub fn attach(f: *Forward) !void {
     const s = try f.gpa.create(State);
     s.* = .{};
     f.prefill_state = s;
+    pf_k4.registerEvict(f);
 }
 
 fn deinitFn(f: *Forward) void {
+    pf_k4.unregisterEvict(f);
     const s = state(f);
     s.deinit(f.gpa);
     f.gpa.destroy(s);
@@ -137,6 +145,7 @@ pub fn plan(f: *Forward, p: *buffers.Plan, rows: u32) !void {
     if (state(f).k4 or (state(f).mode == .replay and f.opts.pf_tbo)) {
         const ws = &state(f).k4ws;
         if (ws.plan == null) {
+            ws.alias = @import("prefill_scratch.zig").enabled(f.opts.pf_tbo);
             ws.plan = .{ .a = f.gpa };
             try planWorkspace(f, &ws.plan.?, rows, layers);
             if (try keepsShared(f)) {
@@ -170,7 +179,7 @@ pub fn planPrograms(f: *Forward, p: *buffers.Plan, rows: u32, layers: []const u3
     var ra = std.heap.ArenaAllocator.init(f.gpa);
     defer ra.deinit();
     const replay = state(f).mode == .replay;
-    const runs = try block_prefill.planRuns(ra.allocator(), f.cfg, f.widths, image_opts.planOptions(f), if (replay) try encoderLayers(f, layers) else layers, if (replay) try decoderLayers(f, layers) else null, rows, if (replay) .encoder else .whole);
+    const runs = try block_prefill.planRuns(ra.allocator(), f.cfg, f.widths, image_opts.runOptions(f), if (replay) try encoderLayers(f, layers) else layers, if (replay) try decoderLayers(f, layers) else null, rows, if (replay) .encoder else .whole);
     for (runs.items) |cs| try p.add(cs);
     try @import("index_scratch.zig").plan(p, rows, image_opts.planOptions(f), f.cfg, "");
 }
@@ -295,9 +304,13 @@ pub fn prompt(f: *Forward, ids_in: []const u32) !void {
     const ids = st.ids.items;
     st.taps_rows = 0;
     try ready(f);
+    st.k4ws.in_use = true;
+    defer st.k4ws.in_use = false;
     // TF_DSV41_PF_4K / _PF_TBO: the workspace for this call, decided on every rank alike (else 2,048-row segments)
-    st.ws_ok = true;
-    if (st.k4 or (st.mode == .replay and f.opts.pf_tbo)) st.ws_ok = try wsAgreed(f);
+    const need_tbo = st.mode == .replay and f.opts.pf_tbo and ids.len >= 2 * @as(usize, @intCast(block_prefill.tbo_min));
+    const need_k4 = st.k4 and ids.len >= K4.rows;
+    st.ws_ok = false;
+    if (need_k4 or need_tbo) st.ws_ok = try wsAgreed(f);
     const seg: usize = segmentRows(f);
     defer st.next.clearRetainingCapacity();
     var at: usize = 0;
@@ -311,7 +324,11 @@ pub fn prompt(f: *Forward, ids_in: []const u32) !void {
                 continue;
             }
         }
-        const n = @min(seg, ids.len - at);
+        if (try @import("forward_prefill_lm.zig").segmentBatch(f, ids[at..], seg)) |consumed| {
+            at += consumed;
+            continue;
+        }
+        const n = singleRows(ids.len - at, st.mode, f.opts.prefill_rows, seg);
         if (st.ahead) ahead(f, ids, at, n, seg);
         try segment(f, ids[at .. at + n], at + n == ids.len and st.mode == .full and !f.front_stage);
         at += n;
@@ -322,6 +339,12 @@ pub fn prompt(f: *Forward, ids_in: []const u32) !void {
 fn pairOf(f: *const Forward, left: usize) ?[2]usize {
     if (!f.opts.pf_tbo or state(f).mode != .replay or !state(f).ws_ok) return null;
     return pairSplit(segmentRows(f), left);
+}
+
+/// Single-segment rows: replay remainders below K4.rows cap at prefill_rows (bounded by seg) for AOT shapes.
+pub fn singleRows(rem: usize, mode: serve_knobs.PrefillMode, prefill_rows: i64, seg: usize) usize {
+    const cap: usize = if (rem < K4.rows and mode == .replay) @min(seg, @as(usize, @intCast(prefill_rows))) else seg;
+    return @min(cap, rem);
 }
 
 /// `pairOf`'s split of `left` rows at segments of `seg` rows (null: one segment at a time).
@@ -355,6 +378,7 @@ fn segmentPair(f: *Forward, ia: []const u32, ib: []const u32) !bool {
     const cs = try wsPair(a, plain, big);
     try k4Acquire(f);
     try reserve(f, start + na + nb);
+    try f.ensureRope(start, start + na + nb);
     // the micro-batches' host sides: B's Engram tail is the slot's after A's ids (tailOf, as A's commit leaves it)
     var pair: Pair = .{ .a = .{ .ids = ia, .pending = .{ .start = start, .n = na }, .tail = .{} }, .b = .{ .ids = ib, .pending = .{ .start = start + na, .n = nb }, .tail = .{} } };
     pair.a.tail.len = f.slot.tail_len;
@@ -397,7 +421,10 @@ fn segmentPair(f: *Forward, ia: []const u32, ib: []const u32) !bool {
 /// Read-ahead of the Engram rows after segment ids[at .. at + n] (next segment or piece); a wrong guess costs a read.
 fn ahead(f: *Forward, ids: []const u32, at: usize, n: usize, seg: usize) void {
     const st = state(f);
-    if (at + n < ids.len) return readAhead(f, ids, at, n, ids[at + n .. at + n + @min(seg, ids.len - at - n)]);
+    if (at + n < ids.len) {
+        const next_n = singleRows(ids.len - at - n, st.mode, f.opts.prefill_rows, seg);
+        return readAhead(f, ids, at, n, ids[at + n .. at + n + next_n]);
+    }
     if (st.next.items.len > 0) readAhead(f, ids, at, n, st.next.items);
 }
 
@@ -429,6 +456,7 @@ fn segment(f: *Forward, ids: []const u32, head: bool) !void {
     const layers = if (replay) try encoderLayers(f, try f.backbone(a)) else try f.backbone(a);
     const start = f.slot.pos;
     try reserve(f, start + n);
+    try f.ensureRope(start, start + n);
     // TF_DSV41_PF_4K: a segment past the forward's rows runs in the workspace (its own roles: block_prefill.ownCalls)
     const big = st.k4 and st.ws_ok and n > f.opts.prefill_rows;
     const o = if (big) k4Options(image_opts.segmentOptions(f, ids)) else image_opts.segmentOptions(f, ids);
@@ -438,7 +466,7 @@ fn segment(f: *Forward, ids: []const u32, head: bool) !void {
         return e;
     };
     const cs = if (big) try block_prefill.ownCallsKeep(a, plain, K4.tag, &st.k4ws.keep) else plain;
-    if (big) try k4Acquire(f);
+    try pf_k4.acquireSegment(f, big, cs);
     // the glue reads the ids (embedding, Engram) and the pending window (positions)
     f.ids = ids;
     f.slot.pending = .{ .start = start, .n = n };

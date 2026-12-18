@@ -199,9 +199,11 @@ __device__ __forceinline__ void group_rows(const Args& a, const int* psh, int* s
         if (e >= 0 && e < GE) atomicAdd(gc + e, 1);
     }
     __syncthreads();
+    const int sh_e = GE - 1;
+    const int sh_used = (GE > 0 && gc[sh_e] > 0) ? 1 : 0;
     const int per = (GE + T - 1) / T, lo = min(GE, tid * per), hi = min(GE, lo + per);
     int used = 0;
-    for (int e = lo; e < hi; ++e) used += gc[e] > 0;
+    for (int e = lo; e < hi; ++e) used += (e != sh_e && gc[e] > 0);
     int inc = used;                                   // inclusive scan in the warp, then over warps
 #pragma unroll
     for (int o = 1; o < 32; o <<= 1) {
@@ -216,15 +218,23 @@ __device__ __forceinline__ void group_rows(const Args& a, const int* psh, int* s
         base += w < warp ? wtot[w] : 0;
         total += wtot[w];
     }
-    int place = base + inc - used;
+    const int ntotal = total + sh_used;
+    int place = sh_used + base + inc - used;
     for (int e = lo; e < hi; ++e)
-        if (gc[e] > 0) {
+        if (e != sh_e && gc[e] > 0) {
             a.gid[place] = e;
             gpl[e] = place;
             cpl[place] = gc[e];
             ++place;
         }
-    if (tid == 0) a.gcnt[0] = total;
+    if (tid == 0) {
+        if (sh_used) {
+            a.gid[0] = sh_e;
+            gpl[sh_e] = 0;
+            cpl[0] = gc[sh_e];
+        }
+        a.gcnt[0] = ntotal;
+    }
     __syncthreads();
     for (int i = tid; i < n; i += T) {               // rank of pick i among its expert's picks: row order
         const int e = psh[i];
@@ -233,7 +243,7 @@ __device__ __forceinline__ void group_rows(const Args& a, const int* psh, int* s
         for (int q = 0; q < i; ++q) rank += psh[q] == e;
         if (rank < a.maxm) a.gmem[(size_t)gpl[e] * a.maxm + rank] = (i / a.slots) * 32 + i % a.slots;
     }
-    for (int q = tid; q < total * a.maxm; q += T)
+    for (int q = tid; q < ntotal * a.maxm; q += T)
         if (q % a.maxm >= cpl[q / a.maxm]) a.gmem[q] = -1;
 }
 
@@ -516,3 +526,10 @@ template __global__ void dsv41_rg::narrow_kernel<16, 1>(const dsv41_rg::Args);
 template __global__ void dsv41_rg::narrow_kernel<16, 2>(const dsv41_rg::Args);
 template __global__ void dsv41_rg::narrow_kernel<16, 4>(const dsv41_rg::Args);
 template __global__ void dsv41_rg::narrow_kernel<16, 8>(const dsv41_rg::Args);
+// 0064 + 0081: Dedicated narrow-only RT=9/10/12 specializations (NW=2 and NW=4, 2 CTAs/SM, 0 spills).
+template __global__ void dsv41_rg::narrow_kernel<9, 2>(const dsv41_rg::Args);
+template __global__ void dsv41_rg::narrow_kernel<10, 2>(const dsv41_rg::Args);
+template __global__ void dsv41_rg::narrow_kernel<12, 2>(const dsv41_rg::Args);
+template __global__ void dsv41_rg::narrow_kernel<9, 4>(const dsv41_rg::Args);
+template __global__ void dsv41_rg::narrow_kernel<10, 4>(const dsv41_rg::Args);
+template __global__ void dsv41_rg::narrow_kernel<12, 4>(const dsv41_rg::Args);

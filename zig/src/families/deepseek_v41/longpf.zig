@@ -7,8 +7,15 @@ const run = @import("run.zig");
 
 /// stream_topk.SPLIT: keys a program scans (positions mode)
 pub const split_keys: i64 = 16384;
-/// stream_topk.BUDGET: bytes of selection scratch a launch (ENGINE-PLAN 5), not the index budget
+/// stream_topk.BUDGET: default bytes of selection scratch a launch (ENGINE-PLAN 5), not the index budget
 pub const budget: i64 = 256 << 20;
+
+/// TF_DSV41_STREAM_BUDGET_MIB: configurable bytes of stream top-k selection scratch a launch (default 256 MiB).
+pub fn budgetBytes() i64 {
+    const mib = @import("sys").environment.read(u32, "TF_DSV41_STREAM_BUDGET_MIB", 256) catch 256;
+    return @as(i64, @max(mib, 1)) << 20;
+}
+
 /// the runtime's own role for a row block's first position (Runner.external)
 pub const pos_role = "s.longpf.pos";
 
@@ -20,7 +27,7 @@ pub fn splits(keys: i64) i64 {
 /// stream_topk.plan: rows a launch so its scratch (rows x splits x 2 K int64) fits the budget.
 pub fn plan(rows: i64, keys: i64, k: i64) i64 {
     const per = splits(keys) * 2 * k * 8;
-    return @max(1, @min(rows, @divFloor(budget, per)));
+    return @max(1, @min(rows, @divFloor(budgetBytes(), per)));
 }
 
 /// TF_DSV41_STREAM_LAZY=1: the stream top-k's scratch held only while prompts that name it prefill (256 MiB at 1M).

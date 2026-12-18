@@ -370,6 +370,7 @@ pub const GpuTarget = struct {
         if (t.rows) |b| return b.targetWindow(segments, choices, t.sampler, t.grammar);
         if (segments.len != 1) return error.Slots;
         const s = segments[0];
+        if (@import("image_opts.zig").hasImage(s.tokens)) return error.ImageInWindow;
         if (s.logrows.len != (if (s.logprobs != null) s.tokens.len else @as(usize, 0))) return error.LogprobRow;
         if (s.slot != 0) return error.Slots;
         if (s.parents != null) {

@@ -23,6 +23,7 @@ pub const reconcile_split = @import("reconcile_split.zig");
 test {
     _ = @import("restore.zig");
     _ = @import("prefix_fail_test.zig");
+    _ = @import("diverge.zig");
     _ = @import("store_residency_linux_test.zig");
     _ = @import("store_residency_test.zig");
     _ = @import("store_failure_test.zig");

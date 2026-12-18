@@ -78,7 +78,7 @@ pub fn generate(gpa: std.mem.Allocator, io: std.Io, pack: []const u8, assets: []
     defer arena.deinit();
     const a = arena.allocator();
     const text = try std.Io.Dir.cwd().readFileAlloc(io, trace, a, .limited(1 << 30));
-    const s = try se.Served.open(gpa, io, pack, assets, try drafts(), null, null);
+    const s = try se.Served.open(gpa, io, pack, assets, try drafts(), null, null, null);
     defer se.Served.close(s);
     @import("model_supervisor.zig").installStopSignals();
     const eng = s.engine();

@@ -144,15 +144,19 @@ pub const Trace = struct {
         });
     }
 
-    /// glibc's free heap returned to the system, logged as RssAnon before and after (a no-op without glibc).
+    /// glibc's free heap returned to the system; always runs on Linux at end of boot, logged when tracing.
     pub fn trim(t: *const Trace) void {
         if (@import("builtin").os.tag != .linux) return;
-        if (!t.on) return;
-        const f = malloc_trim orelse return log.info("boot trace: malloc_trim: not in this libc", .{});
-        const before = procField("/proc/self/status", "RssAnon:");
+        const f = malloc_trim orelse {
+            if (t.on) log.info("boot trace: malloc_trim: not in this libc", .{});
+            return;
+        };
+        const before = if (t.on) procField("/proc/self/status", "RssAnon:") else null;
         _ = f(0);
-        const after = procField("/proc/self/status", "RssAnon:");
-        log.info("boot trace: malloc_trim: RssAnon {d:.3} -> {d:.3} GiB", .{ gib(before), gib(after) });
+        if (t.on) {
+            const after = procField("/proc/self/status", "RssAnon:");
+            log.info("boot trace: malloc_trim: RssAnon {d:.3} -> {d:.3} GiB", .{ gib(before), gib(after) });
+        }
     }
 };
 

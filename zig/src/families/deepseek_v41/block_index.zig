@@ -34,9 +34,32 @@ pub fn ticketLen(e: *const Emitter) i64 {
     return if (e.o.r1 or e.o.r1_sig or e.o.format == .release_fp8) 1024 else 256;
 }
 
+var attn_split_p2_cached: ?bool = null;
+
+fn readSplitP2() bool {
+    if (attn_split_p2_cached) |v| return v;
+    const v = @import("sys").environment.read(bool, "TF_DSV41_ATTN_SPLIT_P2", true) catch true;
+    attn_split_p2_cached = v;
+    return v;
+}
+
 /// attn_cuda.split: CTAs a chunk with `r1` (ATTN_SPLIT 4 up to ATTN_SPLIT_ROWS = 2 rows, 1 above)
 pub fn attnSplit(n: i64) i64 {
     return if (n <= 2) 4 else 1;
+}
+
+pub fn attnSplitFor(n: i64, swa_only: bool) i64 {
+    if (!swa_only and n == 2 and readSplitP2()) return 2;
+    return attnSplit(n);
+}
+
+/// 0078: identity-candidate fast path for ratio-1 candidate source (L20) and its reindex consumers (L24/28/32/36)
+/// whenever physical graph bucket end <= candidate_blocks * candidate_block_size (16,384) and index_bound=1.
+fn identityCand(e: *const Emitter, L: u32, ratio: i64) bool {
+    if (!e.o.index_bound or !e.o.l20_id_cand or ratio != 1) return false;
+    const full_nk: i64 = @as(i64, e.cfg.candidate_blocks) * e.cfg.candidate_block_size;
+    if (e.end() > full_nk) return false;
+    return e.cfg.isCandidateSource(L) or e.cfg.mode(L) == .reindex;
 }
 
 /// The indexer: query projection and rope, scores over the keys, top-k (and a candidate source's blocks).
@@ -45,22 +68,28 @@ pub fn index(e: *Emitter, L: u32, qn: Arg, iw: Arg, qnorm: ?Norm) !void {
     const IH: i64 = e.cfg.index_heads;
     const ID: i64 = e.cfg.index_dim;
     const qi = try e.buf("L.qi", .{}, .bf16, &.{ n, IH * ID });
-    const wq = try e.fmt("L{d}.attn.ix_wq_b", .{L});
-    if (e.w.plain(wq)) {
-        // RMS_FOLD hands this path unnormed rows and no fused norm to fold into: the norm takes its own launch
-        var x = qn;
-        if (qnorm) |nm| {
-            x = try e.buf("L.qn", .{}, .bf16, &.{ n, e.cfg.q_lora });
-            try e.rms(qn, nm.w, x, e.cfg.q_lora);
-        }
-        try e.plain(.{ .w = wq, .x = x, .y = qi, .k = e.cfg.q_lora, .n = @intCast(IH * ID) });
-    } else try e.fusedNorm("qi", &.{.{ .w = wq, .x = qn, .y = qi, .k = e.cfg.q_lora, .n = @intCast(IH * ID) }}, qnorm);
-    try e.rope(qi, IH, ID, ID - 64);
+    // TF_DSV41_IDX_IOTA: no query, rope or scores where the top-k bytes cannot depend on them (iotaSelects)
+    const iota = iotaSelects(e, L);
+    if (!iota) {
+        const wq = try e.fmt("L{d}.attn.ix_wq_b", .{L});
+        if (e.w.plain(wq)) {
+            // RMS_FOLD hands this path unnormed rows and no fused norm to fold into: the norm takes its own launch
+            var x = qn;
+            if (qnorm) |nm| {
+                x = try e.buf("L.qn", .{}, .bf16, &.{ n, e.cfg.q_lora });
+                try e.rms(qn, nm.w, x, e.cfg.q_lora);
+            }
+            try e.plain(.{ .w = wq, .x = x, .y = qi, .k = e.cfg.q_lora, .n = @intCast(IH * ID) });
+        } else try e.fusedNorm("qi", &.{.{ .w = wq, .x = qn, .y = qi, .k = e.cfg.q_lora, .n = @intCast(IH * ID) }}, qnorm);
+        try e.rope(qi, IH, ID, ID - 64);
+    }
     const reindex = e.cfg.mode(L) == .reindex;
     const src = if (reindex) e.cfg.kvSource(L).? else L;
     const ratio: i64 = e.cfg.compressRatio(src);
     const cbs: i64 = e.cfg.candidate_block_size;
-    const nk: i64 = if (reindex) @as(i64, e.cfg.candidate_blocks) * cbs else @divFloor(e.end(), ratio);
+    const full_nk: i64 = @as(i64, e.cfg.candidate_blocks) * cbs;
+    const vis_nk: i64 = @divFloor(e.end(), ratio);
+    const nk: i64 = if (reindex) @min(full_nk, std.mem.alignForward(i64, @max(vis_nk, 1), 64)) else vis_nk;
     const cand = try e.buf("w.cand", .{}, .i32, &.{ n, e.cfg.candidate_blocks });
     // the materialised scores + sort keys within the index budget, else row blocks through `_keys`
     if (reindex) {
@@ -70,9 +99,39 @@ pub fn index(e: *Emitter, L: u32, qn: Arg, iw: Arg, qnorm: ?Norm) !void {
         if (!e.o.rows and n > 16 and nvis >= ft.stream_min and !e.cfg.isCandidateSource(L) and @popCount(e.cfg.index_topk) == 1) return error.Unsupported;
         if (n * nvis * 12 > e.o.index_budget) return e.blocked(L, qi, iw, src, ratio, nvis);
     }
+    const id_cand = identityCand(e, L, ratio);
     const sc = try e.buf("L.scores", .{}, .f32, &.{ n, nk });
-    try e.scoreRows(qi, iw, src, ratio, 0, n, try e.pos(), nk, sc, if (reindex) cand else null);
+    if (!iota) try e.scoreRows(qi, iw, src, ratio, 0, n, try e.pos(), nk, sc, if (reindex and !id_cand) cand else null);
     try e.topkOf(L, sc, cand, nk, ratio, e.o.index_bound);
+}
+
+/// Layer L's dense top-k (`topkOf`, not row blocks) reads at most K entries, and its candidate blocks fit their K.
+fn denseAll(e: *const Emitter, L: u32) bool {
+    if (e.cfg.mode(L) != .full) return false;
+    const k: i64 = e.cfg.index_topk;
+    const nk = @divFloor(e.end(), @as(i64, e.cfg.compressRatio(L)));
+    if (nk > k or e.n * @max(nk, 1) * 12 > e.o.index_budget or topkPlan(nk, null)[1] > topk_max_ept) return false;
+    if (!e.cfg.isCandidateSource(L)) return true;
+    const nb = std.math.divCeil(i64, nk, e.cfg.candidate_block_size) catch return false;
+    return nb <= @as(i64, e.cfg.candidate_blocks) and topkPlan(nb, null)[1] <= topk_max_ept;
+}
+
+/// TF_DSV41_IDX_IOTA: L's top-k selects every valid entry, so its output is the same for any score values.
+pub fn iotaSelects(e: *const Emitter, L: u32) bool {
+    if (!e.o.idx_iota) return false;
+    return switch (e.cfg.mode(L)) {
+        .full => denseAll(e, L),
+        .reindex => blk: {
+            // mode 3's valid entries: the candidate source's blocks, all its visible ones under denseAll, x block size
+            if (!e.cfg.usesCandidates(L)) break :blk false;
+            const c: u32 = @intCast(e.cfg.candidate_source);
+            if (!denseAll(e, c)) break :blk false;
+            const cbs: i64 = e.cfg.candidate_block_size;
+            const nkc = @divFloor(e.end(), @as(i64, e.cfg.compressRatio(c)));
+            break :blk cbs * (std.math.divCeil(i64, nkc, cbs) catch break :blk false) <= @as(i64, e.cfg.index_topk);
+        },
+        else => false,
+    };
 }
 
 /// index.scores over rows [a, a + rows) into `out` [rows, nk]: dense, or over candidate blocks `cand` (Reindex).
@@ -170,8 +229,10 @@ pub fn topk(e: *Emitter, L: u32, scores: Arg, cand: Arg, nk: i64, ratio: i64) !v
 pub fn topkOf(e: *Emitter, L: u32, scores: Arg, cand: Arg, nk: i64, ratio: i64, bound: bool) !void {
     const n = e.n;
     const dtopk = if (bound) "_dtopk_b" else "_dtopk";
-    const topk_ext = if (bound and e.cfg.mode(L) != .reindex) "tf_dsv41_topk_b_v1.topk" else "tf_dsv41_attn_cuda_v1.topk";
     const reindex = e.cfg.mode(L) == .reindex;
+    const id_cand = bound and identityCand(e, L, ratio);
+    const reindex_dense = reindex and id_cand;
+    const topk_ext = if (bound and (!reindex or reindex_dense)) "tf_dsv41_topk_b_v1.topk" else "tf_dsv41_attn_cuda_v1.topk";
     const cbs: i64 = e.cfg.candidate_block_size;
     const sel = try e.selection(L);
     const k: i64 = e.cfg.index_topk;
@@ -218,8 +279,8 @@ pub fn topkOf(e: *Emitter, L: u32, scores: Arg, cand: Arg, nk: i64, ratio: i64, 
         return e.ext(topk_ext, one.items);
     }
     var jobs: [2][8]Arg = undefined;
-    jobs[0] = .{ scores, if (reindex) cand else try e.empty(.i32), sel[0], sel[1], .{ .i = nk }, .{ .i = k }, .{ .i = if (reindex) 3 else 0 }, .{ .i = pl[1] } };
-    const blocks = e.cfg.isCandidateSource(L);
+    jobs[0] = .{ scores, if (reindex and !reindex_dense) cand else try e.empty(.i32), sel[0], sel[1], .{ .i = nk }, .{ .i = k }, .{ .i = if (reindex_dense) 4 else if (reindex) 3 else 0 }, .{ .i = pl[1] } };
+    const blocks = e.cfg.isCandidateSource(L) and !id_cand;
     jobs[1] = jobs[0];
     if (blocks) {
         const nb = std.math.divCeil(i64, nk, cbs) catch unreachable;
