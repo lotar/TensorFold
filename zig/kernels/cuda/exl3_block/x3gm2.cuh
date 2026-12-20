@@ -195,8 +195,8 @@ __device__ __forceinline__ void gm2_item(const Args& a, unsigned char* smem, con
 }
 
 // The widths a v2 launch dispatches and, per width, the ring depth (cut where it would cost a second CTA an SM)
-#define GM2_WIDTHS(X) X(3) X(4) X(5) X(6) X(7) X(8) X(10)
-constexpr int GM2_NWIDTHS = 7;
+#define GM2_WIDTHS(X) X(2) X(3) X(4) X(5) X(6) X(7) X(8) X(10)
+constexpr int GM2_NWIDTHS = 8;
 template <int MATS, int XM, int K2, int MTL, int NG, int KS, int NSA, int NGR>
 struct Ring2 {
     static constexpr bool fits2(int n) {

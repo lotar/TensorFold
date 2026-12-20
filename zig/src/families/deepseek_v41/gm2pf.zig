@@ -10,7 +10,7 @@ const Arg = calls.Arg;
 const Mode = knob_types.GmMode;
 
 /// x3gm.MAX_WIDTHS: the ticket's down half starts there
-pub const max_widths: i64 = 7;
+pub const max_widths: i64 = 8;
 /// x3gm.BM: members a pass of gm2_kernel's tiles (V2_GU 0 / 1, V2_DN 0)
 pub const bm: i64 = 64;
 /// x3gm.tuned2(shx False) without TF_DSV41_GM_CFG
@@ -27,7 +27,7 @@ fn gu2On(e: *const E, r: Routed) bool {
 }
 pub const cfg_dn: i64 = 0;
 /// x3gm.K2S: the widths gm2_kernel dispatches (x3gm.supported refuses a block with any other)
-pub const k2s: u32 = (1 << 3) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 8) | (1 << 10);
+pub const k2s: u32 = (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 8) | (1 << 10);
 
 pub const Get = *const fn ([]const u8) ?[]const u8;
 
@@ -173,4 +173,10 @@ fn down(e: *E, r: Routed, td: Arg, k2d: Arg, p: [5]Arg, j: i64) !void {
         .{ .i = r.D },                      .{ .i = cfg_dn },
         .{ .b = true },                     .{ .b = true },
     });
+}
+
+test "x3gm v2: 1-bit k2 2 dispatches, and the ticket's halves hold a slot for every width" {
+    try std.testing.expect(k2s & (1 << 2) != 0);
+    try std.testing.expectEqual(max_widths, @popCount(k2s));
+    try std.testing.expectEqual(max_widths, @as(i64, @import("block_prefill.zig").gm_widths));
 }
