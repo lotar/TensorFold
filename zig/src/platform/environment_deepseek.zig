@@ -183,6 +183,8 @@ fn Rules(comptime Rule: type) type {
             .{ .name = "TF_DSV41_SLAB_PRUNE_COV", .scope = .dsv41, .kind = .real, .forms = "0.50..1.00 (min retained routed weight fraction per token after cold pruning; default 0.85)" },
             .{ .name = "TF_DSV41_SLAB_LOOKAHEAD", .scope = .dsv41, .kind = .u32, .max = 8, .forms = "0..8 (cross-layer L->L+1 look-ahead router prefetch count; default 3)" },
             .{ .name = "TF_DSV41_ACCEPT_HEAT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (roll back LFU heat for rejected draft rows; default 1)" },
+            .{ .name = "TF_DSV41_PF_VRAM_STAGE_MIB", .scope = .dsv41, .kind = .u32, .max = 65536, .forms = "0..65536 (MiB of VRAM staging host experts before their launches, Pool V on; 0 = off; default 512)" },
+            .{ .name = "TF_DSV41_DEC_VRAM_STAGE", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (decode's Pool A hits read from the VRAM stage, copied during pass 1; default 1)" },
             .{ .name = "TF_DSV41_NON_BOS_GUARD", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (mask 22 1214 BOS-spine experts on pos>0; pos==0 untouched)" },
             .{ .name = "TF_DSV41_GM_V3_FIXED", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
             .{ .name = "TF_DSV41_L20_ID_CAND", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },

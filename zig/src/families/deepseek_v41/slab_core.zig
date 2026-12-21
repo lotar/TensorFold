@@ -470,6 +470,14 @@ pub const ByteSlab = struct {
         return .{ .chunk = try mapPinned(d, len), .len = len };
     }
 
+    /// The same bump slab in cuMemAlloc'd GDDR, no host side: the VRAM stage (`stageAt`).
+    pub fn allocVram(d: *const cuda.Driver, want: u64) !ByteSlab {
+        const len: usize = @intCast(std.mem.alignForward(u64, @max(want, page_size), page_size));
+        var dev: u64 = 0;
+        try d.check(d.api.cuMemAlloc_v2(&dev, len), "cuMemAlloc(slab vram stage)");
+        return .{ .chunk = .{ .host = null, .dev = dev, .slots = 0 }, .len = len };
+    }
+
     pub fn deinit(b: *ByteSlab, d: *const cuda.Driver) void {
         freeChunk(d, b.chunk);
         b.* = undefined;
@@ -496,6 +504,38 @@ pub const ByteSlab = struct {
         return b.chunk.dev + off;
     }
 };
+
+/// Where one launch reads an expert whose bytes sit at GPU address `base` (`host`: in pinned RAM, Pool A / Pool B,
+/// read over PCIe; else GDDR, Pool V): a host expert that still fits the VRAM stage `st` takes its next bytes (`copy`:
+/// the caller's cuMemcpyHtoDAsync of `io_bytes`); anything else keeps `base`. Same bytes either way (bit-exact).
+pub const Staged = struct { dev: u64, copy: bool };
+pub fn stageAt(st: ?*ByteSlab, host: bool, io_bytes: u64, base: u64) Staged {
+    const s = st orelse return .{ .dev = base, .copy = false };
+    if (!host) return .{ .dev = base, .copy = false };
+    const off = s.bump(io_bytes) orelse return .{ .dev = base, .copy = false };
+    return .{ .dev = s.devPtr(off), .copy = true };
+}
+
+/// A split decode call's hits re-split for the VRAM stage (expert_slab.zig, TF_DSV41_DEC_VRAM_STAGE): every hit
+/// `ram.isRam(e)` marks (Pool A) moves, in order, behind the `n_miss` misses into pass 2; the rest stay pass 1's,
+/// compacted in order. `exp_pos[e]`: a pass-1 index (>= 0) or a pass-2 one u as -(u + 2). Returns the moved count.
+pub fn movePass2(hits: []u32, n_hit: *usize, misses: []u32, n_miss: usize, exp_pos: []i16, ram: anytype) usize {
+    var n_ram: usize = 0;
+    var k: usize = 0;
+    for (hits[0..n_hit.*]) |e| {
+        if (ram.isRam(e)) {
+            misses[n_miss + n_ram] = e;
+            exp_pos[e] = -@as(i16, @intCast(n_miss + n_ram)) - 2;
+            n_ram += 1;
+        } else {
+            hits[k] = e;
+            exp_pos[e] = @intCast(k);
+            k += 1;
+        }
+    }
+    n_hit.* = k;
+    return n_ram;
+}
 
 // ---- Size classes ----
 

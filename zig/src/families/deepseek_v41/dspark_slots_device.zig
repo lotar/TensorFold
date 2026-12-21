@@ -324,8 +324,7 @@ pub fn devFinishRound(x: *SlotPass, asks: []const iface.Ask, out: []iface.Propos
     defer scratch.deinit();
     const tc = ph.start(x.f.phases, .@"draft.chain");
     defer tc.stop();
-    try x.one.ensureHostMarkov();
-    defer x.one.releaseHostMarkov();
+    try x.one.ensureHostMarkov(); // the host chain of a round without the device chain: kept for the next such round
     // rows of the round are in sorted-slot order: the j-th sorted ask's rows at j x n
     for (x.order[0..b.n], 0..) |i, j| {
         const a = asks[i];
@@ -387,7 +386,7 @@ pub fn chainResults(x: *SlotPass, ch: *dsd.Chain, asks: []const iface.Ask, out: 
         }
         if (ch.stats.rounds == dsd.Chain.check_rounds) {
             ch.verdict();
-            x.one.releaseHostMarkov();
+            if (!ch.off) x.one.releaseHostMarkov(); // off: the host chain every round from here on keeps it
         }
     }
     for (x.order[0..b.n], 0..) |i, j| {

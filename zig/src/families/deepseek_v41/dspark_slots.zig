@@ -411,7 +411,6 @@ pub const SlotPass = struct {
                 const cv = x.cval[j * n * c ..][0 .. n * c];
                 try x.one.ensureHostMarkov();
                 try dspark.chain(scratch.allocator(), x.one.markov, cd, cv, c, a.anchor, a.params, if (x.one.conf != null) x.hid[j * n * D ..][0 .. n * D] else null, o.drafts, o.conf);
-                if (x.dev != null) x.one.releaseHostMarkov();
                 if (o.cand) |t| {
                     if (t.len != cd.len) return error.CandidateWidth;
                     @memcpy(t, cd);

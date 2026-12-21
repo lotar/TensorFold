@@ -293,7 +293,8 @@ pub const GpuPass = struct {
         x.markov.w2 = w2;
     }
 
-    /// Release the 126 MiB anonymous host Markov mirror and trim glibc heap once GPU chain verification/fallback finishes.
+    /// Release the 126 MiB anonymous host Markov mirror and trim glibc heap: only once the device chain passed its check
+    /// rounds (dspark_slots_device.zig); a host chain that runs every round keeps it (no per-round download + trim).
     pub fn releaseHostMarkov(x: *GpuPass) void {
         if (x.w1.len == 0 and x.w2.len == 0) return;
         const bytes = (x.w1.len + x.w2.len) * 2;
@@ -437,8 +438,7 @@ pub const GpuPass = struct {
         defer scratch.deinit();
         const tc = ph.start(x.f.phases, .@"draft.chain");
         defer tc.stop();
-        try x.ensureHostMarkov();
-        defer if (x.dev != null) x.releaseHostMarkov();
+        try x.ensureHostMarkov(); // kept for the pass's life: this host chain runs every round (freed in deinit)
         try dspark.chain(scratch.allocator(), x.markov, x.cand, x.cval, c, a.anchor, a.params, if (x.conf != null) x.hid else null, out[0].drafts, out[0].conf);
         // trees (lanes' siblings): the gathered candidates and base logits [block][world x k]
         if (out[0].cand) |cd| {

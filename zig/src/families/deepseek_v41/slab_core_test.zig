@@ -1079,3 +1079,127 @@ test "slab AIO: a reap that makes progress resets the run of failures (10, 1 don
     try t.expectEqual(@as(usize, 6), FakeAio.completed);
     try t.expectEqual(@as(usize, 10 + 1 + 10 + 1), FakeAio.getevents_calls);
 }
+
+// ---- VRAM stage (TF_DSV41_PF_VRAM_STAGE_MIB / TF_DSV41_DEC_VRAM_STAGE): placement only, no device ----
+
+const stage_dev: u64 = 0x7000_0000_0000; // a fake GDDR base: the stage's chunk is never dereferenced here
+const pool_dev: u64 = 0x1000_0000_0000; // the experts' own (Pool V / Pool A / Pool B) addresses
+
+fn fakeStage(cap: u64) core.ByteSlab {
+    return .{ .chunk = .{ .host = null, .dev = stage_dev, .slots = 0 }, .len = @intCast(cap) };
+}
+
+/// One layer staged as ensurePrefillLayer does: `host[e]` false = Pool V; returns the bytes copied.
+fn stageLayer(st: ?*core.ByteSlab, io: []const u32, host: []const bool, at: []core.Staged) u64 {
+    if (st) |v| v.reset();
+    var copied: u64 = 0;
+    for (io, host, at, 0..) |n, h, *a, e| {
+        a.* = core.stageAt(st, h, n, pool_dev + e * 16 * MiB);
+        if (a.copy) copied += n;
+    }
+    return copied;
+}
+
+test "vram stage: every expert of a layer gets exactly one address; Pool V zero-copy; host experts fill the cap" {
+    const a = t.allocator;
+    const io = try mixedPack(a, 7, 6 * MiB + 123, 10 * MiB + 5, 20);
+    defer a.free(io);
+    const lay = io[0..experts];
+    var host: [experts]bool = undefined;
+    for (&host, 0..) |*h, e| h.* = e % 3 != 0; // every third expert in Pool V
+    const cap: u64 = 256 * MiB;
+    var st = fakeStage(cap);
+    var at: [experts]core.Staged = undefined;
+    const copied = stageLayer(&st, lay, &host, &at);
+    try t.expect(copied > 0 and st.used <= cap);
+    var staged_bytes: u64 = 0;
+    var spilled = false;
+    for (at, host, lay, 0..) |s, h, n, e| {
+        const own = pool_dev + e * 16 * MiB;
+        if (!h) {
+            try t.expect(!s.copy); // Pool V: its own GDDR, never copied
+            try t.expectEqual(own, s.dev);
+            continue;
+        }
+        if (!s.copy) {
+            try t.expectEqual(own, s.dev); // past the cap: its own pinned bytes (DEVICEMAP), same bits
+            spilled = true;
+            continue;
+        }
+        // staged: inside the stage, page-aligned, disjoint from every other staged expert
+        try t.expect(s.dev >= stage_dev and s.dev + n <= stage_dev + cap);
+        try t.expectEqual(@as(u64, 0), (s.dev - stage_dev) % core.page_size);
+        for (at[0..e], host[0..e], lay[0..e]) |o, oh, on| {
+            if (!oh or !o.copy) continue;
+            try t.expect(s.dev + n <= o.dev or o.dev + on <= s.dev);
+        }
+        staged_bytes += std.mem.alignForward(u64, n, core.page_size);
+    }
+    try t.expect(spilled); // ~170 host experts x 6-10 MiB never fit 256 MiB
+    try t.expectEqual(@as(u64, st.used), staged_bytes);
+}
+
+test "vram stage: no host experts copy nothing; stage off keeps every address" {
+    const io = [_]u32{ page(6 * MiB), page(10 * MiB), page(6 * MiB) };
+    var at: [3]core.Staged = undefined;
+    var st = fakeStage(512 * MiB);
+    try t.expectEqual(@as(u64, 0), stageLayer(&st, &io, &.{ false, false, false }, &at));
+    try t.expectEqual(@as(usize, 0), st.used);
+    for (at, 0..) |s, e| try t.expectEqual(core.Staged{ .dev = pool_dev + e * 16 * MiB, .copy = false }, s);
+    try t.expectEqual(@as(u64, 0), stageLayer(null, &io, &.{ true, true, true }, &at)); // TF_DSV41_PF_VRAM_STAGE_MIB=0
+    for (at, 0..) |s, e| try t.expectEqual(core.Staged{ .dev = pool_dev + e * 16 * MiB, .copy = false }, s);
+}
+
+test "vram stage: each call restarts at the stage's base; a too-big expert is skipped, a later one still fits" {
+    const io = [_]u32{ page(200 * MiB), page(100 * MiB), page(50 * MiB) };
+    var at: [3]core.Staged = undefined;
+    var st = fakeStage(256 * MiB);
+    _ = stageLayer(&st, &io, &.{ true, true, true }, &at);
+    try t.expectEqual(stage_dev, at[0].dev);
+    try t.expect(!at[1].copy); // 200 + 100 > 256
+    try t.expectEqual(stage_dev + 200 * MiB, at[2].dev);
+    _ = stageLayer(&st, io[1..], &.{ true, true }, at[0..2]); // the next call (layer or decode) reuses from 0
+    try t.expectEqual(stage_dev, at[0].dev);
+    try t.expectEqual(stage_dev + 100 * MiB, at[1].dev);
+}
+
+const RamSet = struct {
+    ram: []const bool,
+    pub fn isRam(q: @This(), e: u32) bool {
+        return e < q.ram.len and q.ram[e];
+    }
+};
+
+test "decode vram stage: Pool A hits move behind the misses into pass 2, Pool V hits + shared stay in pass 1" {
+    const E = 8; // id 8 = the shared expert (never Pool A)
+    var ram = [_]bool{ false, true, false, true, true, false, false, false };
+    var hits: [16]u32 = @splat(0);
+    hits[0..6].* = .{ 8, 0, 1, 2, 3, 4 };
+    var misses: [16]u32 = @splat(0);
+    misses[0..2].* = .{ 6, 7 };
+    var exp_pos: [E + 1]i16 = @splat(-1);
+    for (hits[0..6], 0..) |e, u| exp_pos[e] = @intCast(u);
+    for (misses[0..2], 0..) |e, u| exp_pos[e] = -@as(i16, @intCast(u)) - 2;
+    var n_hit: usize = 6;
+    const n_ram = core.movePass2(&hits, &n_hit, &misses, 2, &exp_pos, RamSet{ .ram = &ram });
+    try t.expectEqual(@as(usize, 3), n_ram);
+    try t.expectEqualSlices(u32, &.{ 8, 0, 2 }, hits[0..n_hit]); // pass 1: shared first, order kept
+    try t.expectEqualSlices(u32, &.{ 6, 7, 1, 3, 4 }, misses[0 .. 2 + n_ram]); // pass 2: misses, then Pool A hits
+    // every picked expert in exactly one pass, exp_pos naming its slot there (members are built from it)
+    for (hits[0..n_hit], 0..) |e, u| try t.expectEqual(@as(i16, @intCast(u)), exp_pos[e]);
+    for (misses[0 .. 2 + n_ram], 0..) |e, u| try t.expectEqual(-@as(i16, @intCast(u)) - 2, exp_pos[e]);
+    try t.expectEqual(@as(i16, -1), exp_pos[5]); // never picked
+}
+
+test "decode vram stage: no Pool A hits (or the stage off) leaves both passes as they were" {
+    var hits: [8]u32 = @splat(0);
+    hits[0..3].* = .{ 8, 0, 2 };
+    var misses: [8]u32 = @splat(0);
+    var exp_pos: [9]i16 = @splat(-1);
+    for (hits[0..3], 0..) |e, u| exp_pos[e] = @intCast(u);
+    var n_hit: usize = 3;
+    try t.expectEqual(@as(usize, 0), core.movePass2(&hits, &n_hit, &misses, 0, &exp_pos, RamSet{ .ram = &.{ false, false, false } }));
+    try t.expectEqual(@as(usize, 3), n_hit);
+    try t.expectEqualSlices(u32, &.{ 8, 0, 2 }, hits[0..3]);
+    for (hits[0..3], 0..) |e, u| try t.expectEqual(@as(i16, @intCast(u)), exp_pos[e]);
+}
