@@ -30,6 +30,8 @@ pub const GpuPass = struct {
     markov: dspark.Markov,
     w1: []u16,
     w2: []u16,
+    /// the mirror was lent out (Pass.markov: draft/lanes.zig's sibling trees read it across a propose): never released
+    host_markov_pinned: bool = false,
     conf: ?[]f32,
     arena: std.heap.ArenaAllocator,
     pass_calls: []const calls.Call = &.{},
@@ -296,7 +298,7 @@ pub const GpuPass = struct {
     /// Release the 126 MiB anonymous host Markov mirror and trim glibc heap: only once the device chain passed its check
     /// rounds (dspark_slots_device.zig); a host chain that runs every round keeps it (no per-round download + trim).
     pub fn releaseHostMarkov(x: *GpuPass) void {
-        if (x.w1.len == 0 and x.w2.len == 0) return;
+        if (x.host_markov_pinned or (x.w1.len == 0 and x.w2.len == 0)) return;
         const bytes = (x.w1.len + x.w2.len) * 2;
         if (x.w1.len > 0) x.gpa.free(x.w1);
         if (x.w2.len > 0) x.gpa.free(x.w2);
@@ -310,10 +312,15 @@ pub const GpuPass = struct {
         if (!quiet) std.log.scoped(.dsv41).info("dspark: released host markov mirror ({d} MiB freed)", .{bytes >> 20});
     }
 
-    fn heads(p: *anyopaque) ?dspark.Markov {
-        const x = self(p);
+    /// The host mirror for Pass.markov: its borrower holds the slices across rounds, so from here on it stays.
+    pub fn lendMarkov(x: *GpuPass) ?dspark.Markov {
         x.ensureHostMarkov() catch return null;
+        x.host_markov_pinned = true;
         return x.markov;
+    }
+
+    fn heads(p: *anyopaque) ?dspark.Markov {
+        return self(p).lendMarkov();
     }
 
     /// `rows`: the taps' rows (window or prompt row indices, the last `window` kept), landing at start ..; contiguous.

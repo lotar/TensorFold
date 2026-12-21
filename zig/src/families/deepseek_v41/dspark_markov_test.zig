@@ -35,3 +35,33 @@ test "dspark markov: the mirror is released only at the device chain's passed ve
     try std.testing.expect(std.mem.indexOf(u8, dev[line_start..at], "if (!ch.off)") != null);
     try std.testing.expect(std.mem.indexOf(u8, dev[0..line_start], "if (ch.stats.rounds == dsd.Chain.check_rounds) {\n            ch.verdict();\n") != null);
 }
+
+fn mirrored(gpa: std.mem.Allocator) !GpuPass {
+    var x: GpuPass = undefined;
+    x.gpa = gpa;
+    x.host_markov_pinned = false;
+    x.w1 = try gpa.alloc(u16, 4);
+    x.w2 = try gpa.alloc(u16, 4);
+    x.markov.w1 = x.w1;
+    x.markov.w2 = x.w2;
+    return x;
+}
+
+test "dspark markov: a lent mirror (sibling trees) survives the device chain's passed verdict" {
+    const gpa = std.testing.allocator;
+    var x = try mirrored(gpa);
+    const m = x.pass().markov().?; // draft/lanes.zig's borrow, before propose (check round 8 releases inside it)
+    x.releaseHostMarkov();
+    try std.testing.expect(x.host_markov_pinned);
+    try std.testing.expectEqual(m.w1.ptr, x.w1.ptr); // not freed: the borrow still reads it
+    try std.testing.expectEqual(@as(usize, 4), x.markov.w2.len);
+    gpa.free(x.w1);
+    gpa.free(x.w2);
+}
+
+test "dspark markov: an unlent mirror is released at the verdict (testing allocator: freed, no leak)" {
+    var x = try mirrored(std.testing.allocator);
+    x.releaseHostMarkov();
+    try std.testing.expectEqual(@as(usize, 0), x.w1.len);
+    try std.testing.expectEqual(@as(usize, 0), x.markov.w2.len);
+}

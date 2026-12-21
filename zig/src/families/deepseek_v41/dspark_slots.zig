@@ -350,9 +350,7 @@ pub const SlotPass = struct {
     }
 
     fn heads(p: *anyopaque) ?dspark.Markov {
-        const x = self(p);
-        x.one.ensureHostMarkov() catch return null;
-        return x.one.markov;
+        return self(p).one.lendMarkov();
     }
 
     fn reset(p: *anyopaque, slot: u32) void {

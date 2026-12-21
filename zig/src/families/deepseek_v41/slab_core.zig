@@ -470,9 +470,10 @@ pub const ByteSlab = struct {
         return .{ .chunk = try mapPinned(d, len), .len = len };
     }
 
-    /// The same bump slab in cuMemAlloc'd GDDR, no host side: the VRAM stage (`stageAt`).
-    pub fn allocVram(d: *const cuda.Driver, want: u64) !ByteSlab {
-        const len: usize = @intCast(std.mem.alignForward(u64, @max(want, page_size), page_size));
+    /// The same bump slab in cuMemAlloc'd GDDR, no host side: the VRAM stage (`stageAt`); null under a page.
+    pub fn allocVram(d: *const cuda.Driver, want: u64) !?ByteSlab {
+        const len = vramStageLen(want);
+        if (len == 0) return null;
         var dev: u64 = 0;
         try d.check(d.api.cuMemAlloc_v2(&dev, len), "cuMemAlloc(slab vram stage)");
         return .{ .chunk = .{ .host = null, .dev = dev, .slots = 0 }, .len = len };
@@ -508,12 +509,24 @@ pub const ByteSlab = struct {
 /// Where one launch reads an expert whose bytes sit at GPU address `base` (`host`: in pinned RAM, Pool A / Pool B,
 /// read over PCIe; else GDDR, Pool V): a host expert that still fits the VRAM stage `st` takes its next bytes (`copy`:
 /// the caller's cuMemcpyHtoDAsync of `io_bytes`); anything else keeps `base`. Same bytes either way (bit-exact).
+/// The VRAM stage's length for a budget of `want` bytes: whole pages, rounded down (never past the budget).
+pub fn vramStageLen(want: u64) usize {
+    return @intCast(std.mem.alignBackward(u64, want, page_size));
+}
+
 pub const Staged = struct { dev: u64, copy: bool };
 pub fn stageAt(st: ?*ByteSlab, host: bool, io_bytes: u64, base: u64) Staged {
     const s = st orelse return .{ .dev = base, .copy = false };
     if (!host) return .{ .dev = base, .copy = false };
     const off = s.bump(io_bytes) orelse return .{ .dev = base, .copy = false };
     return .{ .dev = s.devPtr(off), .copy = true };
+}
+
+/// Whether any of a decode call's NVMe `misses` is still being read by the look-ahead (`inflight[e] >= 0`): only
+/// then must the call wait for it (expert_slab.zig); a layer whose misses it does not hold never stalls on it.
+pub fn anyInflight(inflight: []const i8, misses: []const u32) bool {
+    for (misses) |e| if (inflight[e] >= 0) return true;
+    return false;
 }
 
 /// A split decode call's hits re-split for the VRAM stage (expert_slab.zig, TF_DSV41_DEC_VRAM_STAGE): every hit

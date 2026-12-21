@@ -1203,3 +1203,23 @@ test "decode vram stage: no Pool A hits (or the stage off) leaves both passes as
     try t.expectEqualSlices(u32, &.{ 8, 0, 2 }, hits[0..3]);
     for (hits[0..3], 0..) |e, u| try t.expectEqual(@as(i16, @intCast(u)), exp_pos[e]);
 }
+
+test "vram stage: its length rounds the budget down to whole pages (0 under a page: no stage)" {
+    try t.expectEqual(@as(usize, 0), core.vramStageLen(0));
+    try t.expectEqual(@as(usize, 0), core.vramStageLen(core.page_size - 1));
+    try t.expectEqual(@as(usize, core.page_size), core.vramStageLen(core.page_size));
+    for ([_]u64{ 512 * MiB, 512 * MiB + 1, 3 * GiB + 4095, 777_777_777 }) |want| {
+        const len = core.vramStageLen(want);
+        try t.expect(len <= want and want - len < core.page_size);
+        try t.expectEqual(@as(usize, 0), len % core.page_size);
+    }
+}
+
+test "decode look-ahead: a call waits only when one of its NVMe misses is still in flight there" {
+    var inflight: [16]i8 = @splat(-1);
+    inflight[5] = 0;
+    inflight[9] = 1;
+    try t.expect(!core.anyInflight(&inflight, &.{})); // 0-miss layer (Pool A hits staged): never stalls
+    try t.expect(!core.anyInflight(&inflight, &.{ 1, 2, 3 })); // disjoint
+    try t.expect(core.anyInflight(&inflight, &.{ 2, 9 }));
+}
