@@ -1223,3 +1223,22 @@ test "decode look-ahead: a call waits only when one of its NVMe misses is still 
     try t.expect(!core.anyInflight(&inflight, &.{ 1, 2, 3 })); // disjoint
     try t.expect(core.anyInflight(&inflight, &.{ 2, 9 }));
 }
+
+test "vram stage: a failed restage leaves no layer published (no layer-major reuse of a half-written stage)" {
+    const src = @embedFile("expert_slab.zig");
+    const reset = src[std.mem.indexOf(u8, src, "    fn resetStage(s: *Slab) void {").?..];
+    const reset_body = reset[0..std.mem.indexOf(u8, reset, "\n    }\n").?];
+    try t.expect(std.mem.indexOf(u8, reset_body, "s.stage_layer = none;") != null); // every reset unpublishes
+    try t.expectEqual(@as(usize, 1), std.mem.count(u8, src, "s.stage_layer = L;")); // one publisher
+    const fn_at = std.mem.indexOf(u8, src, "    fn stagePrefillTp(").?;
+    const body = src[fn_at..][0..std.mem.indexOf(u8, src[fn_at..], "\n    }\n").?];
+    const first_try = std.mem.indexOf(u8, body, "try ").?;
+    // invalidated before anything can fail ...
+    try t.expect(std.mem.indexOf(u8, body, "s.pf_loaded_gm_layer[half] = none;").? < first_try);
+    try t.expect(std.mem.indexOf(u8, body, "s.resetStage();").? < first_try);
+    // ... published only after the last copy / upload that can fail
+    const publish = std.mem.indexOf(u8, body, "s.stage_layer = L;").?;
+    try t.expect(std.mem.lastIndexOf(u8, body, "try ").? < publish);
+    // and the reuse is gated on it
+    try t.expect(std.mem.indexOf(u8, src, "(s.vram_stage == null or s.stage_layer == L)") != null);
+}

@@ -506,15 +506,15 @@ pub const ByteSlab = struct {
     }
 };
 
-/// Where one launch reads an expert whose bytes sit at GPU address `base` (`host`: in pinned RAM, Pool A / Pool B,
-/// read over PCIe; else GDDR, Pool V): a host expert that still fits the VRAM stage `st` takes its next bytes (`copy`:
-/// the caller's cuMemcpyHtoDAsync of `io_bytes`); anything else keeps `base`. Same bytes either way (bit-exact).
 /// The VRAM stage's length for a budget of `want` bytes: whole pages, rounded down (never past the budget).
 pub fn vramStageLen(want: u64) usize {
     return @intCast(std.mem.alignBackward(u64, want, page_size));
 }
 
 pub const Staged = struct { dev: u64, copy: bool };
+/// Where one launch reads an expert whose bytes sit at GPU address `base` (`host`: in pinned RAM, Pool A / Pool B,
+/// read over PCIe; else GDDR, Pool V): a host expert that still fits the VRAM stage `st` takes its next bytes (`copy`:
+/// the caller's cuMemcpyHtoDAsync of `io_bytes`); anything else keeps `base`. Same bytes either way (bit-exact).
 pub fn stageAt(st: ?*ByteSlab, host: bool, io_bytes: u64, base: u64) Staged {
     const s = st orelse return .{ .dev = base, .copy = false };
     if (!host) return .{ .dev = base, .copy = false };

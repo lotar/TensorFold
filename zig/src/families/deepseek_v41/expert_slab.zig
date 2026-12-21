@@ -757,12 +757,12 @@ pub const Slab = struct {
         return if (core.locKind(l) == .ram) s.pools.hostPtr(l) else null;
     }
 
-    /// The VRAM stage emptied for a new call's experts; `L`: the prefill layer whose tables will point into it (none:
-    /// a decode call's), so a layer-major reuse of another layer's tables never reads it.
-    fn resetStage(s: *Slab, L: u32) void {
+    /// The VRAM stage emptied for a new call's experts: no layer's tables point into it until a restage of that
+    /// layer fully succeeded (stagePrefillTp publishes stage_layer), so a layer-major reuse never reads it early.
+    fn resetStage(s: *Slab) void {
         const v = if (s.vram_stage) |*v| v else return;
         v.reset();
-        s.stage_layer = L;
+        s.stage_layer = none;
     }
 
     /// `key`'s GPU address for this call's launches: its VRAM-stage copy (cuMemcpyHtoDAsync of its pinned `host`
@@ -1511,7 +1511,7 @@ pub const Slab = struct {
             aio_live = true;
         }
 
-        // Step 2: Build DEVICEMAP uids/ucount/members for Pass 1 (hits) and Pass 2 (misses) (~2 us)
+        // Step 2: Build DEVICEMAP uids/ucount/members for Pass 1 (hits) and Pass 2 (misses + staged Pool A hits) (~2 us)
         const tp_stride: usize = @as(usize, s.num_experts) + 1;
         const off_u_hit: usize = 0;
         const off_c_hit: usize = tp_stride;
@@ -1578,7 +1578,7 @@ pub const Slab = struct {
         errdefer if (stage_live) s.stage_stream.?.synchronize() catch |e| log.err("expert_slab: stage stream drain failed ({t})", .{e});
         if (n_ram > 0) {
             stage_live = true;
-            s.resetStage(none);
+            s.resetStage();
             for (misses[n_miss..n_p2]) |e| {
                 const key = L * s.num_experts + e;
                 const ent = s.entries[key];
@@ -2253,9 +2253,11 @@ pub const Slab = struct {
     /// B[half] copy, else an address no launch reads), the host ones that fit staged into the VRAM stage first.
     /// `picked` (sparse prefill's bitset): only those are staged; null (dense): every expert. Returns the residents.
     fn stagePrefillTp(s: *Slab, r: *run.Runner, L: u32, half: u1, picked: ?[]const u64) !usize {
-        // the copies below read Pool B[half]: fenced from the first one on, even if a later one fails
+        // the copies below read Pool B[half]: fenced from the first one on, even if a later one fails; and no reuse of
+        // this half's tables or the stage is authorized until every copy and upload below succeeded
         s.pf[half].staged = true;
-        s.resetStage(L);
+        s.pf_loaded_gm_layer[half] = none;
+        s.resetStage();
         const Et: usize = s.num_experts;
         const fallback = s.pools.fallbackDev();
         const tg = s.tp_shadow[0..Et];
@@ -2275,15 +2277,14 @@ pub const Slab = struct {
             tu[e] = base + ent.w3_off;
             td[e] = base + ent.w2_off;
         }
-        // pageable tp_shadow: the driver stages it before the call returns, so the next layer may rewrite it
+        // uploadAsync owns a pinned copy of each table until the stream passes it: tp_shadow is free to rewrite at once
         var nb: [64]u8 = undefined;
         const bytes = Et * @sizeOf(u64);
-        if (r.addressOf(try std.fmt.bufPrint(&nb, "s.L{d}.gm.tg", .{L}))) |dst|
-            try r.d.check(r.d.api.cuMemcpyHtoDAsync_v2(dst, tg.ptr, bytes, r.stream.handle), "slab.gm_tg");
-        if (r.addressOf(try std.fmt.bufPrint(&nb, "s.L{d}.gm.tu", .{L}))) |dst|
-            try r.d.check(r.d.api.cuMemcpyHtoDAsync_v2(dst, tu.ptr, bytes, r.stream.handle), "slab.gm_tu");
-        if (r.addressOf(try std.fmt.bufPrint(&nb, "s.L{d}.gm.td", .{L}))) |dst|
-            try r.d.check(r.d.api.cuMemcpyHtoDAsync_v2(dst, td.ptr, bytes, r.stream.handle), "slab.gm_td");
+        for ([_][]const u8{ "tg", "tu", "td" }, [_][]u64{ tg, tu, td }) |nm, tab| {
+            if (r.addressOf(try std.fmt.bufPrint(&nb, "s.L{d}.gm.{s}", .{ L, nm }))) |dst|
+                try cuda.DeviceBuffer.uploadAsync(.{ .d = r.d, .ptr = dst, .len = bytes }, 0, std.mem.sliceAsBytes(tab), r.stream.handle);
+        }
+        if (s.vram_stage != null) s.stage_layer = L; // every copy and upload in: the stage holds layer L
         return resident;
     }
 
