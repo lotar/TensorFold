@@ -105,14 +105,10 @@ pub const Slab = struct {
     pf_loaded_gm_layer: [2]u32 = .{ none, none },
     pf_reuses: u64 = 0,
 
-    // VRAM stage (TF_DSV41_PF_VRAM_STAGE_MIB, Pool V on): host experts (Pool A / Pool B) a launch reads, copied into
-    // GDDR first (core.stageAt). Prefill copies on r.stream (stream order fences every reuse); decode on stage_stream.
+    // VRAM stage (TF_DSV41_PF_VRAM_STAGE_MIB, Pool V on): prefill's host experts (Pool A / Pool B) a launch reads,
+    // copied into GDDR first (core.stageAt) on r.stream (stream order fences every reuse).
     vram_stage: ?core.ByteSlab = null,
     stage_layer: u32 = none, // the prefill layer whose s.L{L}.gm tables point into the stage
-    stage_stream: ?cuda.Stream = null, // TF_DSV41_DEC_VRAM_STAGE: decode's pass-2 copies, overlapped with pass 1
-    stage_ev: ?cuda.Event = null,
-    stage_tp_host: []u64 = &.{}, // pinned DEVICEMAP [3 * num_experts]: pass 2's tables (the persistent dec_tp untouched)
-    stage_tp_dev: u64 = 0,
 
     // Reusable host scratch buffers (zero per-step allocations)
     pick_host: []i32, // pinned DEVICEMAP decode window picks (64 * 16)
@@ -342,8 +338,7 @@ pub const Slab = struct {
         const stage_bytes = if ((try core.vramCacheGibEnv()) != null) try core.effectiveVramBudget(d, @as(f64, @floatFromInt(stage_mib)) / 1024.0, try core.vramReserveGibEnv()) else 0;
         var vram_stage: ?core.ByteSlab = try core.ByteSlab.allocVram(d, stage_bytes); // whole pages within the budget
         errdefer if (vram_stage) |*v| v.deinit(d);
-        const dec_stage = vram_stage != null and try @import("sys").environment.read(bool, "TF_DSV41_DEC_VRAM_STAGE", true);
-        if (vram_stage) |v| log.info("expert_slab: VRAM stage {d} MiB for host experts (prefill; decode pass 2: {})", .{ v.len >> 20, dec_stage });
+        if (vram_stage) |v| log.info("expert_slab: VRAM stage {d} MiB for prefill's host experts", .{v.len >> 20});
         var sz = try core.Sized.init(gpa, d, "expert_slab", entries, num_layers, num_experts, cache_gib, 2);
         errdefer if (pools_safe) sz.deinit(gpa, d) else sz.res.deinit(gpa);
         const size_plan = sz.plan;
@@ -436,19 +431,6 @@ pub const Slab = struct {
         const split_host: [*]i32 = @ptrCast(@alignCast(split_raw.?));
         @memset(split_host[0..split_elems], -1);
 
-        // Decode pass 2's own pointer tables (pinned DEVICEMAP, 3 x num_experts) when it reads the VRAM stage
-        var stage_tp_host: []u64 = &.{};
-        var stage_tp_dev: u64 = 0;
-        errdefer if (stage_tp_host.len > 0) {
-            _ = d.api.cuMemFreeHost(@ptrCast(stage_tp_host.ptr));
-        };
-        if (dec_stage) {
-            var raw: ?*anyopaque = null;
-            try d.check(d.api.cuMemHostAlloc(&raw, 3 * @as(usize, num_experts) * @sizeOf(u64), cu_memhostregister_devicemap), "slab.stage_tp_alloc");
-            stage_tp_host = @as([*]u64, @ptrCast(@alignCast(raw.?)))[0 .. 3 * @as(usize, num_experts)];
-            try d.check(d.api.cuMemHostGetDevicePointer_v2(&stage_tp_dev, raw, 0), "slab.stage_tp_devptr");
-        }
-
         var ticket_gu_miss_dev: u64 = 0;
         try d.check(d.api.cuMemAlloc_v2(&ticket_gu_miss_dev, split_ticket_bytes), "slab.ticket_alloc");
         errdefer _ = d.api.cuMemFree_v2(ticket_gu_miss_dev);
@@ -534,8 +516,6 @@ pub const Slab = struct {
             .pool_b = .{ pool_b0, pool_b1 },
             .pf = .{ .{ .cold_off = cold0 }, .{ .cold_off = cold1 } },
             .vram_stage = vram_stage,
-            .stage_tp_host = stage_tp_host,
-            .stage_tp_dev = stage_tp_dev,
             .dec_aio = dec_aio,
             .pf_aio = pf_aio,
             .pick_host = pick_host,
@@ -584,17 +564,6 @@ pub const Slab = struct {
         errdefer s.pf[0].ev_gpu_done.?.deinit();
         s.pf[1].ev_gpu_done = try cuda.Event.init(d, false);
         errdefer s.pf[1].ev_gpu_done.?.deinit();
-        if (dec_stage) {
-            s.stage_stream = try cuda.Stream.init(d, true);
-            s.stage_ev = cuda.Event.init(d, false) catch |e| {
-                s.stage_stream.?.deinit();
-                return e;
-            };
-        }
-        errdefer if (s.stage_stream) |*st| {
-            s.stage_ev.?.deinit();
-            st.deinit();
-        };
 
         // Pre-warm Pool V + Pool A round-robin across all layers so every layer starts with >= its floor resident,
         // each layer's hottest (persisted experts.freq) in Pool V
@@ -630,7 +599,6 @@ pub const Slab = struct {
     }
 
     pub fn deinit(s: *Slab) void {
-        if (s.stage_stream) |st| st.synchronize() catch |e| log.err("expert_slab: stage stream drain failed ({t})", .{e});
         s.drainLookahead();
         s.drainPrefetch();
         s.saveFreq();
@@ -641,9 +609,6 @@ pub const Slab = struct {
         if (s.dec_ev) |*ev| ev.deinit();
         if (s.pf[0].ev_gpu_done) |*ev| ev.deinit();
         if (s.pf[1].ev_gpu_done) |*ev| ev.deinit();
-        if (s.stage_ev) |*ev| ev.deinit();
-        if (s.stage_stream) |*st| st.deinit();
-        if (s.stage_tp_host.len > 0) _ = s.d.api.cuMemFreeHost(@ptrCast(s.stage_tp_host.ptr));
         if (s.vram_stage) |*v| v.deinit(s.d);
         // A pool is unmapped only once every context that reads into it is torn down (Pool B: sparse prefill's
         // dec_aio and the prefetch's pf_aio; Pool A: decode's dec_aio and look-ahead's la_aio).
@@ -975,10 +940,9 @@ pub const Slab = struct {
     }
 
     /// Split Hit/Miss MoE GPU+NVMe Overlap for TF_DSV41_X3LD_EPI=1:
-    /// Submits O_DIRECT AIO for cold experts immediately, runs Pass 1 (the resident hits + shared expert; with the
-    /// VRAM stage, TF_DSV41_DEC_VRAM_STAGE, Pool V hits only) on GPU via x3ld_epi.gateup + x3ld_epi.down while NVMe DMA
-    /// (and the Pool A hits' stage copies) run in parallel, then reaps AIO and launches Pass 2 (the cold experts, and
-    /// the staged Pool A hits even on a 0-miss layer) into the SAME down ticket buffer (100% bit-exact reduction!).
+    /// Submits O_DIRECT AIO for cold experts immediately, runs Pool A resident experts (incl. shared expert)
+    /// on GPU via x3ld_epi.gateup + x3ld_epi.down while NVMe DMA runs in parallel, then reaps AIO and
+    /// launches Pass 2 for cold experts into the SAME down ticket buffer (100% bit-exact reduction!).
     pub fn runDecodeEpiSplit(s: *Slab, r: *run.Runner, c: *const calls.Call) !void {
         s.drainPrefetch();
         const pick_t = c.args[0].arg.t;
@@ -1371,24 +1335,9 @@ pub const Slab = struct {
             }
         }
 
-        // 0 NVMe misses: the stream is idle since the pick sync, so one lazy Pool A -> Pool V promotion first
-        if (n_miss == 0) try s.promoteHottest(L, hits[0..n_hit], cur_gen);
-
-        // TF_DSV41_DEC_VRAM_STAGE: Pool A hits (placed after the promotion) move behind the misses into pass 2, which
-        // reads them from the VRAM stage copied on stage_stream while pass 1 (Pool V hits + shared expert) runs.
-        // Pass 2 = misses[0..n_miss] (NVMe) ++ misses[n_miss..n_p2] (Pool A hits); the down ticket counts every live
-        // slot of a row across both passes and its last arrival sums them in slot order: any split is bit-exact.
-        const n_ram: usize = if (s.stage_stream == null) 0 else core.movePass2(&hits, &n_hit, &misses, n_miss, &exp_pos, struct {
-            s: *const Slab,
-            L: u32,
-            pub fn isRam(q: @This(), e: u32) bool { // the shared expert (e >= num_experts) stays in pass 1
-                return e < q.s.num_experts and core.locKind(q.s.res.resident[q.L * q.s.num_experts + e]) == .ram;
-            }
-        }{ .s = s, .L = L });
-        const n_p2 = n_miss + n_ram;
-
-        // Fast path A: 0 NVMe misses and nothing to stage
-        if (n_p2 == 0) {
+        // Fast path A: 0 NVMe misses! (stream idle since the pick sync: one lazy Pool A -> Pool V promotion first)
+        if (n_miss == 0) {
+            try s.promoteHottest(L, hits[0..n_hit], cur_gen);
             if (!any_pruned) {
                 // Zero split overhead: single launch using GPU's original uids/members/pick/cw
                 memBarrier();
@@ -1440,7 +1389,13 @@ pub const Slab = struct {
                 try o.x3ldEpi(g_hit_dn, down_kind, 1, epi_dn_use);
             }
             _ = r.d.api.cuStreamQuery(r.stream.handle);
-            if (!la_waiting_for_L) s.lookaheadAfter(r, L, x_dev, n_rows, D, n_slots, cur_gen);
+            // Zero-contention look-ahead: SSD is 100% idle on this 0-miss layer, so launch L+1 router on la_stream
+            // and stream top-1 predicted cold expert (91% hit rate) during L's MoE + L+1's attention (~2.8 ms)!
+            if (s.la_max > 0 and x_dev != 0 and L + 1 < s.num_layers and n_rows <= 16 and !la_waiting_for_L) {
+                if (s.startLookaheadRouter(r, L + 1, x_dev, n_rows, D, n_slots)) {
+                    s.dispatchLookaheadPrefetch(L + 1, n_rows, n_slots, cur_gen);
+                }
+            }
             s.finishDecodeStats();
             return;
         }
@@ -1466,7 +1421,7 @@ pub const Slab = struct {
             s.failMisses(dec_got[0..dec_pending]);
         };
 
-        // Fast path B: no pass-1 hits (all cold, rare) -> synchronous AIO + drain la_thread + single launch
+        // Fast path B: 0 hits (all cold, rare) -> synchronous AIO + drain la_thread + single launch
         if (n_hit == 0) {
             if (n_dec_reqs > 0) {
                 const rd_bytes = try s.dec_aio.readAll(s.fd, s.reqs_buf[0..n_dec_reqs]);
@@ -1475,7 +1430,7 @@ pub const Slab = struct {
                 s.dec_nvme_bytes += rd_bytes;
                 s.dec_nvme_ns += monotonicNs() -| t0;
             }
-            if (la_waiting_for_L and core.anyInflight(&la_inflight_map, misses[0..n_miss])) {
+            if (la_waiting_for_L) {
                 s.drainLookahead();
                 for (misses[0..n_miss]) |e| {
                     if (la_inflight_map[e] >= 0) {
@@ -1504,14 +1459,14 @@ pub const Slab = struct {
             return;
         }
 
-        // OVERLAP FAST PATH (n_hit > 0 and n_p2 > 0: NVMe misses and/or staged Pool A hits):
+        // OVERLAP FAST PATH (n_hit > 0 and n_miss > 0):
         // Step 1: Fire non-blocking O_DIRECT Linux AIO for unpredicted cold experts immediately (~10 us)!
         if (n_dec_reqs > 0) {
             aio_st = try s.dec_aio.startAsync(s.fd, s.reqs_buf[0..n_dec_reqs]);
             aio_live = true;
         }
 
-        // Step 2: Build DEVICEMAP uids/ucount/members for Pass 1 (hits) and Pass 2 (misses + staged Pool A hits) (~2 us)
+        // Step 2: Build DEVICEMAP uids/ucount/members for Pass 1 (hits) and Pass 2 (misses) (~2 us)
         const tp_stride: usize = @as(usize, s.num_experts) + 1;
         const off_u_hit: usize = 0;
         const off_c_hit: usize = tp_stride;
@@ -1529,13 +1484,13 @@ pub const Slab = struct {
 
         for (hits[0..n_hit], 0..) |e, u| uids_hit_h[u] = @intCast(e);
         ucount_hit_h[0] = @intCast(n_hit);
-        for (misses[0..n_p2], 0..) |e, u| uids_miss_h[u] = @intCast(e);
-        ucount_miss_h[0] = @intCast(n_p2);
+        for (misses[0..n_miss], 0..) |e, u| uids_miss_h[u] = @intCast(e);
+        ucount_miss_h[0] = @intCast(n_miss);
 
         var hit_cnt: [512]u16 = undefined;
         var miss_cnt: [512]u16 = undefined;
         @memset(hit_cnt[0..n_hit], 0);
-        @memset(miss_cnt[0..n_p2], 0);
+        @memset(miss_cnt[0..n_miss], 0);
 
         for (active_pick, 0..) |raw_id, i| {
             if (raw_id < 0) continue;
@@ -1563,36 +1518,13 @@ pub const Slab = struct {
             var j: usize = hit_cnt[u];
             while (j < maxm) : (j += 1) mem_hit_h[u * maxm + j] = -1;
         }
-        for (0..n_p2) |u| {
+        for (0..n_miss) |u| {
             var j: usize = miss_cnt[u];
             while (j < maxm) : (j += 1) mem_miss_h[u * maxm + j] = -1;
         }
         memBarrier();
 
-        // The Pool A hits' copies into the VRAM stage on stage_stream, overlapped with pass 1 and the NVMe reads (the
-        // pick sync above drained r.stream: no launch still reads the stage), into pass 2's own tables
-        const stp = s.stage_tp_host;
-        const Ne: usize = s.num_experts;
-        // until r.stream waits on stage_ev, an error return must not leave stage_stream copying (Pool A -> stage)
-        var stage_live = false;
-        errdefer if (stage_live) s.stage_stream.?.synchronize() catch |e| log.err("expert_slab: stage stream drain failed ({t})", .{e});
-        if (n_ram > 0) {
-            stage_live = true;
-            s.resetStage();
-            for (misses[n_miss..n_p2]) |e| {
-                const key = L * s.num_experts + e;
-                const ent = s.entries[key];
-                const sl = s.res.resident[key];
-                const base = try s.stageExpert(s.stage_stream.?, key, s.ramHost(sl), s.pools.devPtr(sl));
-                stp[e] = base + ent.w1_off;
-                stp[Ne + e] = base + ent.w3_off;
-                stp[2 * Ne + e] = base + ent.w2_off;
-            }
-            try s.stage_ev.?.record(s.stage_stream.?);
-            _ = r.d.api.cuStreamQuery(s.stage_stream.?.handle);
-        }
-
-        // Step 3: Immediately launch Pass 1 (the hits, Pool V only when staged, + shared expert) while NVMe DMA runs!
+        // Step 3: Immediately launch Pass 1 (Pool A hits + shared expert) on GPU while NVMe DMA runs in parallel!
         // Pass 1 leaves the shared down ticket mid-count until Pass 2 arrives: an error in between zeroes both tickets
         // after Pass 1 (stream order), so the next call's reduction starts from zero.
         var ticket_dirty = true;
@@ -1628,7 +1560,7 @@ pub const Slab = struct {
             s.dec_nvme_bytes += rd_bytes;
             s.dec_nvme_ns += monotonicNs() -| t0;
         }
-        if (la_waiting_for_L and core.anyInflight(&la_inflight_map, misses[0..n_miss])) {
+        if (la_waiting_for_L) {
             s.drainLookahead();
             for (misses[0..n_miss]) |e| {
                 if (la_inflight_map[e] >= 0) {
@@ -1651,36 +1583,22 @@ pub const Slab = struct {
             tg[e] = base + ent.w1_off;
             tu[e] = base + ent.w3_off;
             td[e] = base + ent.w2_off;
-            if (n_ram > 0) {
-                stp[e] = tg[e];
-                stp[Ne + e] = tu[e];
-                stp[2 * Ne + e] = td[e];
-            }
         }
         memBarrier();
 
-        // Step 5: Launch Pass 2 (cold experts + staged Pool A hits) on the same CUDA stream; gateup uses isolated ticket_gu_miss_dev,
+        // Step 5: Launch Pass 2 (cold experts) on the same CUDA stream; gateup uses isolated ticket_gu_miss_dev,
         // down shares epi_dn_use.ticket so last arrival reduces all slots [0..slots-1] in fixed order -> exact!
         var g_miss_gu = g_gu_orig;
         g_miss_gu.uids = s.split_dev + off_u_miss * @sizeOf(i32);
         g_miss_gu.ucount = s.split_dev + off_c_miss * @sizeOf(i32);
         g_miss_gu.members = s.split_dev + off_m_miss * @sizeOf(i32);
-        g_miss_gu.nexp = n_p2;
+        g_miss_gu.nexp = n_miss;
 
         var g_miss_dn = g_dn_orig;
         g_miss_dn.uids = g_miss_gu.uids;
         g_miss_dn.ucount = g_miss_gu.ucount;
         g_miss_dn.members = g_miss_gu.members;
-        g_miss_dn.nexp = n_p2;
-        if (n_ram > 0) {
-            // pass 2 reads its own tables, after the stage copies (a GPU-side wait: no host stall)
-            g_miss_gu.tp0 = s.stage_tp_dev;
-            g_miss_gu.tp1 = s.stage_tp_dev + Ne * @sizeOf(u64);
-            g_miss_dn.tp0 = s.stage_tp_dev + 2 * Ne * @sizeOf(u64);
-            g_miss_dn.tp1 = g_miss_dn.tp0;
-            try r.stream.wait(s.stage_ev.?);
-            stage_live = false; // r.stream orders everything after the copies now
-        }
+        g_miss_dn.nexp = n_miss;
 
         var epi_gu_miss = epi_gu_use;
         epi_gu_miss.ticket = s.ticket_gu_miss_dev;
@@ -1689,9 +1607,8 @@ pub const Slab = struct {
         try o.x3ldEpi(g_miss_dn, down_kind, 1, epi_dn_use);
         ticket_dirty = false;
         _ = r.d.api.cuStreamQuery(r.stream.handle);
-        if (n_miss == 0 and !la_waiting_for_L) s.lookaheadAfter(r, L, x_dev, n_rows, D, n_slots, cur_gen); // Pool A hits staged
 
-        if (n_miss > 0) s.dec_split_overlaps += 1;
+        s.dec_split_overlaps += 1;
         s.finishDecodeStats();
     }
 
@@ -1771,16 +1688,6 @@ pub const Slab = struct {
             if (r.weights.get(bname)) |bw| s.la_bias_dev[L] = bw.ptr;
         }
         s.la_weights_cached = true;
-    }
-
-    /// Zero-contention look-ahead after a 0-miss layer's launches: the SSD is 100% idle, so launch the L+1 router on
-    /// la_stream and stream its top predicted cold experts (91% hit rate) during L's MoE + L+1's attention (~2.8 ms)!
-    fn lookaheadAfter(s: *Slab, r: *run.Runner, L: u32, x_dev: u64, n_rows: usize, D: usize, n_slots: usize, cur_gen: u64) void {
-        if (s.la_max > 0 and x_dev != 0 and L + 1 < s.num_layers and n_rows <= 16) {
-            if (s.startLookaheadRouter(r, L + 1, x_dev, n_rows, D, n_slots)) {
-                s.dispatchLookaheadPrefetch(L + 1, n_rows, n_slots, cur_gen);
-            }
-        }
     }
 
     fn startLookaheadRouter(s: *Slab, r: *run.Runner, next_L: u32, x_dev: u64, n_rows: usize, D: usize, n_slots: usize) bool {

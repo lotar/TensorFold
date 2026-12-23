@@ -522,34 +522,6 @@ pub fn stageAt(st: ?*ByteSlab, host: bool, io_bytes: u64, base: u64) Staged {
     return .{ .dev = s.devPtr(off), .copy = true };
 }
 
-/// Whether any of a decode call's NVMe `misses` is still being read by the look-ahead (`inflight[e] >= 0`): only
-/// then must the call wait for it (expert_slab.zig); a layer whose misses it does not hold never stalls on it.
-pub fn anyInflight(inflight: []const i8, misses: []const u32) bool {
-    for (misses) |e| if (inflight[e] >= 0) return true;
-    return false;
-}
-
-/// A split decode call's hits re-split for the VRAM stage (expert_slab.zig, TF_DSV41_DEC_VRAM_STAGE): every hit
-/// `ram.isRam(e)` marks (Pool A) moves, in order, behind the `n_miss` misses into pass 2; the rest stay pass 1's,
-/// compacted in order. `exp_pos[e]`: a pass-1 index (>= 0) or a pass-2 one u as -(u + 2). Returns the moved count.
-pub fn movePass2(hits: []u32, n_hit: *usize, misses: []u32, n_miss: usize, exp_pos: []i16, ram: anytype) usize {
-    var n_ram: usize = 0;
-    var k: usize = 0;
-    for (hits[0..n_hit.*]) |e| {
-        if (ram.isRam(e)) {
-            misses[n_miss + n_ram] = e;
-            exp_pos[e] = -@as(i16, @intCast(n_miss + n_ram)) - 2;
-            n_ram += 1;
-        } else {
-            hits[k] = e;
-            exp_pos[e] = @intCast(k);
-            k += 1;
-        }
-    }
-    n_hit.* = k;
-    return n_ram;
-}
-
 // ---- Size classes ----
 
 pub const Budget = struct {

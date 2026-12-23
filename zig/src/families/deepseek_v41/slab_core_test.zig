@@ -1080,7 +1080,7 @@ test "slab AIO: a reap that makes progress resets the run of failures (10, 1 don
     try t.expectEqual(@as(usize, 10 + 1 + 10 + 1), FakeAio.getevents_calls);
 }
 
-// ---- VRAM stage (TF_DSV41_PF_VRAM_STAGE_MIB / TF_DSV41_DEC_VRAM_STAGE): placement only, no device ----
+// ---- VRAM stage (TF_DSV41_PF_VRAM_STAGE_MIB): placement only, no device ----
 
 const stage_dev: u64 = 0x7000_0000_0000; // a fake GDDR base: the stage's chunk is never dereferenced here
 const pool_dev: u64 = 0x1000_0000_0000; // the experts' own (Pool V / Pool A / Pool B) addresses
@@ -1158,50 +1158,9 @@ test "vram stage: each call restarts at the stage's base; a too-big expert is sk
     try t.expectEqual(stage_dev, at[0].dev);
     try t.expect(!at[1].copy); // 200 + 100 > 256
     try t.expectEqual(stage_dev + 200 * MiB, at[2].dev);
-    _ = stageLayer(&st, io[1..], &.{ true, true }, at[0..2]); // the next call (layer or decode) reuses from 0
+    _ = stageLayer(&st, io[1..], &.{ true, true }, at[0..2]); // the next layer reuses from 0
     try t.expectEqual(stage_dev, at[0].dev);
     try t.expectEqual(stage_dev + 100 * MiB, at[1].dev);
-}
-
-const RamSet = struct {
-    ram: []const bool,
-    pub fn isRam(q: @This(), e: u32) bool {
-        return e < q.ram.len and q.ram[e];
-    }
-};
-
-test "decode vram stage: Pool A hits move behind the misses into pass 2, Pool V hits + shared stay in pass 1" {
-    const E = 8; // id 8 = the shared expert (never Pool A)
-    var ram = [_]bool{ false, true, false, true, true, false, false, false };
-    var hits: [16]u32 = @splat(0);
-    hits[0..6].* = .{ 8, 0, 1, 2, 3, 4 };
-    var misses: [16]u32 = @splat(0);
-    misses[0..2].* = .{ 6, 7 };
-    var exp_pos: [E + 1]i16 = @splat(-1);
-    for (hits[0..6], 0..) |e, u| exp_pos[e] = @intCast(u);
-    for (misses[0..2], 0..) |e, u| exp_pos[e] = -@as(i16, @intCast(u)) - 2;
-    var n_hit: usize = 6;
-    const n_ram = core.movePass2(&hits, &n_hit, &misses, 2, &exp_pos, RamSet{ .ram = &ram });
-    try t.expectEqual(@as(usize, 3), n_ram);
-    try t.expectEqualSlices(u32, &.{ 8, 0, 2 }, hits[0..n_hit]); // pass 1: shared first, order kept
-    try t.expectEqualSlices(u32, &.{ 6, 7, 1, 3, 4 }, misses[0 .. 2 + n_ram]); // pass 2: misses, then Pool A hits
-    // every picked expert in exactly one pass, exp_pos naming its slot there (members are built from it)
-    for (hits[0..n_hit], 0..) |e, u| try t.expectEqual(@as(i16, @intCast(u)), exp_pos[e]);
-    for (misses[0 .. 2 + n_ram], 0..) |e, u| try t.expectEqual(-@as(i16, @intCast(u)) - 2, exp_pos[e]);
-    try t.expectEqual(@as(i16, -1), exp_pos[5]); // never picked
-}
-
-test "decode vram stage: no Pool A hits (or the stage off) leaves both passes as they were" {
-    var hits: [8]u32 = @splat(0);
-    hits[0..3].* = .{ 8, 0, 2 };
-    var misses: [8]u32 = @splat(0);
-    var exp_pos: [9]i16 = @splat(-1);
-    for (hits[0..3], 0..) |e, u| exp_pos[e] = @intCast(u);
-    var n_hit: usize = 3;
-    try t.expectEqual(@as(usize, 0), core.movePass2(&hits, &n_hit, &misses, 0, &exp_pos, RamSet{ .ram = &.{ false, false, false } }));
-    try t.expectEqual(@as(usize, 3), n_hit);
-    try t.expectEqualSlices(u32, &.{ 8, 0, 2 }, hits[0..3]);
-    for (hits[0..3], 0..) |e, u| try t.expectEqual(@as(i16, @intCast(u)), exp_pos[e]);
 }
 
 test "vram stage: its length rounds the budget down to whole pages (0 under a page: no stage)" {
@@ -1213,15 +1172,6 @@ test "vram stage: its length rounds the budget down to whole pages (0 under a pa
         try t.expect(len <= want and want - len < core.page_size);
         try t.expectEqual(@as(usize, 0), len % core.page_size);
     }
-}
-
-test "decode look-ahead: a call waits only when one of its NVMe misses is still in flight there" {
-    var inflight: [16]i8 = @splat(-1);
-    inflight[5] = 0;
-    inflight[9] = 1;
-    try t.expect(!core.anyInflight(&inflight, &.{})); // 0-miss layer (Pool A hits staged): never stalls
-    try t.expect(!core.anyInflight(&inflight, &.{ 1, 2, 3 })); // disjoint
-    try t.expect(core.anyInflight(&inflight, &.{ 2, 9 }));
 }
 
 test "vram stage: a failed restage leaves no layer published (no layer-major reuse of a half-written stage)" {
